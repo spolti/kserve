@@ -1,0 +1,50 @@
+---
+# Runs one check of a suite (see run_suite.yml). Expects suite_check.
+
+- name: "{{ suite_title }} [{{ suite_check.id }}] | decide whether to run"
+  vars:
+    _missing: "{{ suite_check.needs_install | default([]) | difference(kserve_install_types) }}"
+    _reasons:
+      - "{{ '' if suite_check.enabled | default(true) | bool else 'disabled (enabled: false in ' ~ suite_name ~ '_checks)' }}"
+      - "{{ ('not selected by -e ' ~ suite_name ~ '_checks_only') if (_suite_only | length > 0 and suite_check.id not in _suite_only) else '' }}"
+      - "{{ 'needs deployment_mode=raw' if (suite_check.raw_only | default(false) | bool and deployment_mode | default('raw') != 'raw') else '' }}"
+      - "{{ 'needs deployment_mode=serverless' if (suite_check.serverless_only | default(false) | bool and deployment_mode | default('raw') != 'serverless') else '' }}"
+      - "{{ ('needs the ' ~ (_missing | join(', ')) ~ ' install') if _missing | length > 0 else '' }}"
+  ansible.builtin.set_fact:
+    _suite_check_dir: "{{ _suite_dir }}/{{ suite_check.id }}"
+    _suite_skip: "{{ _reasons | select | first | default('') }}"
+
+- name: "{{ suite_title }} [{{ suite_check.id }}] | record skip"
+  ansible.builtin.set_fact:
+    _suite_results: >-
+      {{ _suite_results + [{
+           'group': suite_check.id, 'check': suite_check.title, 'result': 'SKIP',
+           'detail': _suite_skip, 'evidence': ''
+         }] }}
+  when: _suite_skip | length > 0
+
+- name: "{{ suite_title }} [{{ suite_check.id }}] | run"
+  when: _suite_skip | length == 0
+  block:
+    - name: "{{ suite_title }} [{{ suite_check.id }}] | create evidence directory"
+      ansible.builtin.file:
+        path: "{{ _suite_check_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: "{{ suite_title }} [{{ suite_check.id }}] | run check"
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/{{ suite_check.tasks }}"
+      vars:
+        suite_check_dir: "{{ _suite_check_dir }}"
+
+  # A check records its own failures; this only catches one that broke off.
+  rescue:
+    - name: "{{ suite_title }} [{{ suite_check.id }}] | record aborted check"
+      ansible.builtin.set_fact:
+        _suite_results: >-
+          {{ _suite_results + [{
+               'group': suite_check.id, 'check': suite_check.title ~ ': check aborted', 'result': 'FAIL',
+               'detail': ((ansible_failed_task.name | default('')) ~ ': ' ~ (ansible_failed_result.msg | default(''))
+                          ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim | regex_replace('\s+', ' ') | truncate(300),
+               'evidence': suite_check.id ~ '/'
+             }] }}

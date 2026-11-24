@@ -1,0 +1,158 @@
+---
+# One logger scenario: an event sink, an InferenceService whose predictor
+# logs to it (mode all), and requests sent through the predictor Service, so
+# they pass through the injected logger sidecar (the agent container).
+#
+# Expects (besides frame_begin.yml's facts):
+#   lgs  {id, isvc, sink, logger (extra logger fields, merged into
+#         {mode: all, url: <sink>}), requests: [{id, path}]}
+#
+# Sets _lg:
+#   sc           the isvc_scenario result (_sc)
+#   ok           sink ready and InferenceService Ready: requests were sent
+#   root         why requests were not sent ('' when ok), the observed fact
+#   root_evidence  file that shows it, relative to the check directory
+#   agent        {present, image, args} of the agent container in the pod
+#   obs          {<request id>: {status, body, request, response,
+#                 statuscode, response_body, events, sent}}
+#
+# Files under <check dir>/<id>/: input-sink.yaml, sink-rollout.txt,
+# pod-agent.txt, <request id>-client.txt, <request id>-events.txt, sink.log,
+# plus the isvc_scenario files.
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | initialize"
+  ansible.builtin.set_fact:
+    _lg_dir: "{{ _chk_dir }}/{{ lgs.id }}"
+    _lg_obs: {}
+    _lg_agent: {present: false, image: "", args: []}
+    _lg_sink: {}
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | create scenario directory"
+  ansible.builtin.file:
+    path: "{{ _lg_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | write event sink manifest"
+  vars:
+    lg_sink_name: "{{ lgs.sink }}"
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'logger-sink.yml.j2') }}"
+    dest: "{{ _lg_dir }}/input-sink.yaml"
+    mode: "0644"
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | deploy the event sink"
+  ansible.builtin.shell: |
+    f={{ (_lg_dir ~ '/sink-rollout.txt') | quote }}
+    {
+      kubectl apply -f {{ (_lg_dir ~ '/input-sink.yaml') | quote }} &&
+      kubectl rollout status deployment/{{ lgs.sink | quote }} -n {{ test_namespace | quote }} --timeout={{ _chk_timeout }}s
+    } > "$f" 2>&1
+    rc=$?
+    cat "$f"
+    exit $rc
+  register: _lg_sink
+  changed_when: true
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | create the InferenceService with the logger"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: "{{ lgs.id }}"
+      isvc: "{{ lgs.isvc }}"
+      wait_ready: true
+      containers: "{{ [_cp_http | combine({'name': 'kserve-container', 'command': ['python3', '-u', '-c', lg_predictor_script]})] }}"
+      logger: >-
+        {{ {'mode': 'all', 'url': 'http://' ~ lgs.sink ~ '.' ~ test_namespace ~ '.svc.cluster.local'}
+           | combine(lgs.logger | default({})) }}
+
+# The agent is injected into the pod by the pod mutating webhook, so it shows
+# in the pod, not in the Deployment.
+- name: "{{ _chk_label }} [{{ lgs.id }}] | read the agent container of the predictor pod"
+  ansible.builtin.shell: |
+    kubectl get pods -n {{ test_namespace | quote }} \
+      -l serving.kserve.io/inferenceservice={{ lgs.isvc | quote }} -o json \
+    | python3 -I -c '
+    import json, sys
+    pods = json.load(sys.stdin).get("items", [])
+    agent = {"present": False, "image": "", "args": [], "containers": []}
+    if pods:
+        cs = pods[0]["spec"]["containers"]
+        agent["containers"] = [c["name"] for c in cs]
+        for c in cs:
+            if c["name"] == "agent":
+                agent.update(present=True, image=c.get("image", ""), args=c.get("args", []))
+    print(json.dumps(agent))
+    '
+  register: _lg_pod
+  changed_when: false
+  failed_when: false
+  when: _sc.outcome == 'created'
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | keep the agent container"
+  ansible.builtin.set_fact:
+    _lg_agent: "{{ _lg_pod.stdout | from_json }}"
+  when: (_lg_pod.rc | default(1)) == 0 and (_lg_pod.stdout | default('')).startswith('{')
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | write agent container evidence"
+  ansible.builtin.copy:
+    content: |
+      {% if _sc.outcome != 'created' %}
+      No pod ({{ _sc.outcome }}): {{ _sc.reason }}
+      See {{ _sc.reason_evidence }}.
+      {% elif not (_lg_agent.containers | default([])) %}
+      No predictor pod found for {{ lgs.isvc }}.
+      {% else %}
+      Predictor pod containers: {{ _lg_agent.containers | join(' ') }}
+      {% if _lg_agent.present %}
+      agent image: {{ _lg_agent.image }}
+      agent args:
+      {% for a in _lg_agent.args %}
+        {{ a }}
+      {% endfor %}
+      {% else %}
+      No agent container: the logger sidecar was not injected.
+      {% endif %}
+      {% endif %}
+    dest: "{{ _lg_dir }}/pod-agent.txt"
+    mode: "0644"
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | name the root cause when requests cannot be sent"
+  vars:
+    _sink_ok: "{{ (_lg_sink.rc | default(1)) == 0 }}"
+  ansible.builtin.set_fact:
+    _lg_root: >-
+      {{ '' if (_sink_ok | bool and _sc.ready | bool)
+         else ('event sink not ready: ' ~ (_lg_sink.stdout | default('') | trim | regex_replace('\s+', ' '))) if not _sink_ok | bool
+         else ('no Deployment (' ~ _sc.outcome ~ '): ' ~ _sc.reason) if _sc.outcome != 'created'
+         else ('InferenceService not Ready within ' ~ _chk_timeout ~ 's: ' ~ (_sc.isvc_status or 'no status')) }}
+    _lg_root_evidence: >-
+      {{ '' if (_sink_ok | bool and _sc.ready | bool)
+         else (lgs.id ~ '/sink-rollout.txt') if not _sink_ok | bool
+         else _sc.reason_evidence if _sc.outcome != 'created'
+         else (lgs.id ~ '/isvc-status.txt') }}
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | send requests and read the logged events"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/logger/logger_request.yml"
+  loop: "{{ lgs.requests }}"
+  loop_control:
+    loop_var: lgr
+    label: "{{ lgr.id }} {{ lgr.path }}"
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | save the sink log"
+  ansible.builtin.shell: |
+    kubectl logs deployment/{{ lgs.sink | quote }} -n {{ test_namespace | quote }} --tail=-1 \
+      > {{ (_lg_dir ~ '/sink.log') | quote }} 2>&1 || true
+  changed_when: false
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ lgs.id }}] | summarize"
+  ansible.builtin.set_fact:
+    _lg:
+      sc: "{{ _sc }}"
+      ok: "{{ _lg_root | length == 0 }}"
+      root: "{{ _lg_root }}"
+      root_evidence: "{{ _lg_root_evidence }}"
+      agent: "{{ _lg_agent }}"
+      obs: "{{ _lg_obs }}"

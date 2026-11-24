@@ -1,0 +1,52 @@
+---
+# Opens a predictor check: points the evidence kit at the kserve controller,
+# starts the run window and records the "controller is the PR build" precheck.
+# Every predictor check starts with this and ends with frame_end.yml.
+#
+# Expects chk_label (short label for task names) and suite_check_dir.
+# Sets _chk_dir, _chk_label, _chk_timeout, _chk_results, and the container
+# building blocks _cp_http (serves HTTP on 8080) and _cp_sleep (just sleeps):
+#   containers: "{{ [_cp_sleep | combine({'name': 'sidecar'}), ...] }}"
+
+- name: "{{ chk_label }} | point the evidence kit at the kserve controller"
+  ansible.builtin.set_fact:
+    ev_controller_ns: "{{ kserve_namespace }}"
+    ev_controller_selector: control-plane=kserve-controller-manager
+    ev_controller_container: manager
+
+- name: "{{ chk_label }} | initialize"
+  ansible.builtin.set_fact:
+    _chk_dir: "{{ suite_check_dir }}"
+    _chk_label: "{{ chk_label }}"
+    _chk_timeout: "{{ cp_timeout }}"
+    _chk_results: []
+    _cp_http:
+      image: "{{ cp_image }}"
+      command: "{{ cp_http_command }}"
+      ports: [{containerPort: 8080, protocol: TCP}]
+      resources: "{{ cp_container_resources }}"
+    _cp_sleep:
+      image: "{{ cp_image }}"
+      command: "{{ cp_sleep_command }}"
+      resources: "{{ cp_container_resources }}"
+
+- name: "{{ chk_label }} | ensure test namespace exists"
+  ansible.builtin.shell: |
+    kubectl create namespace {{ test_namespace }} --dry-run=client -o yaml | kubectl apply -f -
+  changed_when: false
+
+- name: "{{ chk_label }} | start run window"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/run_begin.yml"
+  vars:
+    ev_label: "{{ chk_label }}"
+    ev_run_dir: "{{ _chk_dir }}"
+
+- name: "{{ chk_label }} | record controller image precheck"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'precheck: kserve controller runs the PR build',
+           'result': 'PASS' if (':' ~ pr_image_tag) in _ev_run_image else 'FAIL',
+           'detail': _ev_run_image | replace('\n', '; '),
+           'evidence': 'controller-image.txt'
+         }] }}

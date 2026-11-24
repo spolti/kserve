@@ -1,0 +1,28 @@
+---
+# Shared evidence kit: starts the whole-check window. Records the controller
+# image (for the "PR build" precheck) and restart counts.
+#
+# Expects ev_run_dir, and the ev_controller_* facts set by the check.
+# Sets _ev_run_since, _ev_run_image (one "pod<TAB>image" line per pod).
+
+- name: "{{ ev_label | default('check') }} | start run window"
+  ansible.builtin.set_fact:
+    _ev_run_since: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime((now().timestamp() - evidence_clock_skew | int) | int, utc=true) }}"
+
+- name: "{{ ev_label | default('check') }} | record controller image and restarts"
+  ansible.builtin.shell: |
+    d={{ ev_run_dir | quote }}
+    mkdir -p "$d"
+    kubectl get pods -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[*].restartCount}{"\n"}{end}' \
+      > "$d/controller-restarts-start.txt" 2>&1
+    kubectl get pods -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[?(@.name=="{{ ev_controller_container }}")].image}{"\n"}{end}' 2>&1 \
+      | tee "$d/controller-image.txt"
+  register: _ev_run_begin
+  changed_when: false
+  failed_when: false
+
+- name: "{{ ev_label | default('check') }} | keep controller image"
+  ansible.builtin.set_fact:
+    _ev_run_image: "{{ _ev_run_begin.stdout | default('') | trim }}"

@@ -1,0 +1,290 @@
+---
+# One InferenceService scenario for the predictor checks: write the manifest,
+# send it (server-side dry-run or apply), wait for a definite outcome, read
+# the Deployment and Service back, collect the evidence.
+#
+# Expects:
+#   sc          {id, isvc, containers, dry_run (bool), wait_ready (bool),
+#                request_from (container to send a request from, optional),
+#                logger (predictor logger spec, optional)}
+#   _chk_dir    evidence directory of the check; the scenario uses <_chk_dir>/<id>
+#   _chk_label  short label for task names
+#   _chk_timeout seconds to wait for an outcome / readiness
+#
+# Sets _sc:
+#   admitted     the API server accepted the object (dry-run or apply)
+#   admission    admission error, webhook prefix stripped ('' when admitted)
+#   names        container names after defaulting (dry-run only)
+#   outcome      dry-run | admission-rejected | created | invalidspec |
+#                deployment-rejected | panic | timeout | setup-error
+#   containers   predictor Deployment container names, space separated
+#   target_port  first port's targetPort of the predictor Service
+#   ready        InferenceService Ready (when wait_ready)
+#   request      first lines of the response through the Service
+#   request_ok   the response was HTTP 200
+#   isvc_status  one-line InferenceService outcome (isvc-status.txt)
+#   panics       controller panics naming the InferenceService (summary lines)
+#   error        setup error text, when the scenario broke off
+#   reason       why the scenario did not reach a Deployment, as the
+#                observed fact ('' when it did): the InferenceService status
+#                line, the admission message, the panic, or the setup error
+#   reason_evidence  file that shows the reason, relative to the check
+#                directory (<id>/isvc-status.txt, <id>/admission-stderr.txt, ...)
+#
+# A file for a step that never happened (deployment-containers.txt,
+# request-through-service.txt) is rewritten to state the reason.
+
+- name: "{{ _chk_label }} [{{ sc.id }}] | start evidence"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: "{{ _chk_label }} [{{ sc.id }}]"
+    ev_dir: "{{ _chk_dir }}/{{ sc.id }}"
+
+- name: "{{ _chk_label }} [{{ sc.id }}] | reset scenario facts"
+  ansible.builtin.set_fact:
+    _sc_deploy: "{{ sc.isvc }}-predictor"
+    _sc_adm: {}
+    _sc_wait: {}
+    _sc_ready: {}
+    _sc_containers: {}
+    _sc_port: {}
+    _sc_req: {}
+    _sc_names: []
+    _sc_error: ""
+
+- name: "{{ _chk_label }} [{{ sc.id }}] | run scenario"
+  vars:
+    cp_isvc: {name: "{{ sc.isvc }}", containers: "{{ sc.containers }}", logger: "{{ sc.logger | default({}) }}"}
+  block:
+    - name: "{{ _chk_label }} [{{ sc.id }}] | write input manifest"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'cp-isvc.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-isvc.yaml"
+        mode: "0644"
+
+    # Admission runs the defaulting and validating webhooks in both modes. An
+    # admission rejection is an outcome here, not a setup error.
+    - name: "{{ _chk_label }} [{{ sc.id }}] | send to the API server ({{ 'server-side dry-run' if sc.dry_run | default(false) else 'apply' }})"
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        {% if sc.dry_run | default(false) %}
+        kubectl create --dry-run=server -o json -f input-isvc.yaml > admitted-isvc.json 2> admission-stderr.txt
+        {% else %}
+        kubectl apply -f input-isvc.yaml > apply-output.txt 2> admission-stderr.txt
+        {% endif %}
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _sc_adm
+      changed_when: not (sc.dry_run | default(false))
+      failed_when: false
+
+    - name: "{{ _chk_label }} [{{ sc.id }}] | read container names after defaulting"
+      ansible.builtin.set_fact:
+        _sc_names: >-
+          {{ (lookup('file', _ev_dir ~ '/admitted-isvc.json') | from_json).spec.predictor.containers
+             | map(attribute='name', default='<unnamed>') | list }}
+      when: sc.dry_run | default(false) and _sc_adm.rc == 0
+
+    - name: "{{ _chk_label }} [{{ sc.id }}] | write container names after defaulting"
+      ansible.builtin.copy:
+        content: |
+          {% if _sc_adm.rc == 0 %}
+          Admitted. Containers after defaulting, in order:
+          {% for n in _sc_names %}
+            {{ loop.index0 }}: {{ n }}
+          {% endfor %}
+          {% else %}
+          Rejected at admission:
+          {{ _sc_adm.stderr | trim }}
+          {% endif %}
+        dest: "{{ _ev_dir }}/containers-after-defaulting.txt"
+        mode: "0644"
+      when: sc.dry_run | default(false)
+
+    # Stop as soon as the outcome is definite: Deployment created, InvalidSpec
+    # reported, Deployment rejected by the API server, or a controller panic.
+    - name: "{{ _chk_label }} [{{ sc.id }}] | wait for an outcome"
+      ansible.builtin.shell: |
+        ns={{ test_namespace | quote }}
+        if kubectl get deployment {{ _sc_deploy | quote }} -n "$ns" -o name >/dev/null 2>&1; then
+          echo created; exit 0
+        fi
+        ts=$(kubectl get inferenceservice {{ sc.isvc | quote }} -n "$ns" \
+               -o jsonpath='{.status.modelStatus.transitionStatus}' 2>/dev/null)
+        if [ "$ts" = InvalidSpec ]; then
+          echo invalidspec; exit 0
+        fi
+        msg=$(kubectl get inferenceservice {{ sc.isvc | quote }} -n "$ns" \
+                -o jsonpath='{.status.conditions[?(@.type=="PredictorReady")].message}' 2>/dev/null)
+        case "$msg" in
+          *"is invalid"*|*"Duplicate value"*) echo deployment-rejected; exit 0 ;;
+        esac
+        if kubectl logs -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+             -c {{ ev_controller_container | quote }} --tail=-1 --since-time={{ _ev_since | quote }} 2>/dev/null \
+           | grep -E {{ evidence_panic_regex | quote }} | grep -q {{ sc.isvc | quote }}; then
+          echo panic; exit 0
+        fi
+        echo waiting
+      register: _sc_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (_chk_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: _sc_wait.stdout != 'waiting'
+      # Running out of retries marks the task failed; a timeout is an outcome.
+      ignore_errors: true
+      when: not (sc.dry_run | default(false)) and _sc_adm.rc == 0
+
+    - name: "{{ _chk_label }} [{{ sc.id }}] | wait for the InferenceService to be Ready"
+      ansible.builtin.command: >-
+        kubectl wait --for=condition=Ready inferenceservice/{{ sc.isvc }}
+        -n {{ test_namespace }} --timeout={{ _chk_timeout }}s
+      register: _sc_ready
+      changed_when: false
+      failed_when: false
+      when:
+        - sc.wait_ready | default(false)
+        - (_sc_wait.stdout | default('')) == 'created'
+
+    - name: "{{ _chk_label }} [{{ sc.id }}] | read Deployment container names"
+      ansible.builtin.command: >-
+        kubectl get deployment {{ _sc_deploy }} -n {{ test_namespace }}
+        -o jsonpath='{.spec.template.spec.containers[*].name}'
+      register: _sc_containers
+      changed_when: false
+      failed_when: false
+      when: not (sc.dry_run | default(false)) and _sc_adm.rc == 0
+
+    - name: "{{ _chk_label }} [{{ sc.id }}] | read Service target port"
+      ansible.builtin.command: >-
+        kubectl get service {{ _sc_deploy }} -n {{ test_namespace }}
+        -o jsonpath='{.spec.ports[0].targetPort}'
+      register: _sc_port
+      changed_when: false
+      failed_when: false
+      when: not (sc.dry_run | default(false)) and _sc_adm.rc == 0
+
+    # From a container of the pod (the image has python3) through the Service.
+    - name: "{{ _chk_label }} [{{ sc.id }}] | request through the predictor Service"
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - exec
+          - -n
+          - "{{ test_namespace }}"
+          - "deployment/{{ _sc_deploy }}"
+          - -c
+          - "{{ sc.request_from }}"
+          - --
+          - python3
+          - -c
+          - >-
+            import urllib.request as u;
+            url='http://{{ _sc_deploy }}.{{ test_namespace }}.svc.cluster.local/';
+            print('GET', url);
+            r=u.urlopen(url, timeout=15);
+            print(r.status, r.reason);
+            print(r.read(400).decode(errors='replace'))
+      register: _sc_req
+      changed_when: false
+      failed_when: false
+      when:
+        - sc.request_from | default('') | length > 0
+        - (_sc_ready.rc | default(1)) == 0
+
+  rescue:
+    - name: "{{ _chk_label }} [{{ sc.id }}] | record setup error"
+      ansible.builtin.set_fact:
+        _sc_error: >-
+          {{ ((ansible_failed_task.name | default('')) ~ ': ' ~ (ansible_failed_result.msg | default(''))
+              ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim | regex_replace('\s+', ' ') | truncate(300) }}
+
+  always:
+    - name: "{{ _chk_label }} [{{ sc.id }}] | collect evidence"
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: "{{ _chk_label }} [{{ sc.id }}]"
+        ev_objects: "{{ [] if sc.dry_run | default(false) else ['inferenceservice/' ~ sc.isvc, 'deployment/' ~ _sc_deploy, 'service/' ~ _sc_deploy] }}"
+        ev_match: ["{{ sc.isvc }}"]
+        ev_isvc: "{{ '' if sc.dry_run | default(false) else sc.isvc }}"
+        ev_deploy: "{{ '' if sc.dry_run | default(false) else _sc_deploy }}"
+        ev_pods_selector: "{{ '' if sc.dry_run | default(false) else 'serving.kserve.io/inferenceservice=' ~ sc.isvc }}"
+
+- name: "{{ _chk_label }} [{{ sc.id }}] | summarize scenario"
+  vars:
+    _dry: "{{ sc.dry_run | default(false) | bool }}"
+    _admitted: "{{ (_sc_adm.rc | default(1)) == 0 }}"
+    _isvc_file: "{{ lookup('file', _ev_dir ~ '/isvc-status.txt', errors='ignore') | default('', true) }}"
+  ansible.builtin.set_fact:
+    _sc:
+      id: "{{ sc.id }}"
+      admitted: "{{ _admitted | bool }}"
+      admission: >-
+        {{ '' if _admitted | bool else (_sc_adm.stderr | default('') | trim
+           | regex_replace('^Error from server \([^)]*\): error when (creating|applying) "[^"]*": ', '')
+           | regex_replace('admission webhook "[^"]*" denied the request: ', '')
+           | regex_replace('\s+', ' ')) }}
+      names: "{{ _sc_names }}"
+      outcome: >-
+        {{ 'setup-error' if _sc_error | length > 0
+           else ('dry-run' if _dry | bool and _admitted | bool
+           else ('admission-rejected' if not _admitted | bool
+           else (_sc_wait.stdout | default('timeout') | replace('waiting', 'timeout')))) }}
+      containers: "{{ _sc_containers.stdout | default('') | trim if (_sc_containers.rc | default(1)) == 0 else '' }}"
+      target_port: "{{ _sc_port.stdout | default('') | trim if (_sc_port.rc | default(1)) == 0 else '' }}"
+      ready: "{{ (_sc_ready.rc | default(1)) == 0 }}"
+      request: "{{ (_sc_req.stdout | default('')).splitlines()[:2] | join(' / ') }}"
+      request_ok: "{{ (_sc_req.rc | default(1)) == 0 and (_sc_req.stdout | default('')).splitlines() | select('match', '^200 ') | list | length > 0 }}"
+      isvc_status: "{{ (_isvc_file.splitlines() | first | default('')) if _isvc_file | length > 0 else '' }}"
+      panics: "{{ _ev.stdout_lines | default([]) }}"
+      error: "{{ _sc_error }}"
+
+- name: "{{ _chk_label }} [{{ sc.id }}] | name the reason"
+  vars:
+    _o: "{{ _sc.outcome }}"
+    _wait_s: "{{ _chk_timeout }}"
+  ansible.builtin.set_fact:
+    _sc: >-
+      {{ _sc | combine({
+           'reason': ('' if _o in ['created', 'dry-run']
+                      else ('setup error: ' ~ _sc.error) if _o == 'setup-error'
+                      else ('rejected at admission: ' ~ _sc.admission) if _o == 'admission-rejected'
+                      else ('controller panicked: ' ~ (_sc.panics | first | default('see the controller log'))) if _o == 'panic'
+                      else ('no outcome within ' ~ _wait_s ~ 's: ' ~ (_sc.isvc_status or 'no status')) if _o == 'timeout'
+                      else (_sc.isvc_status or _o)),
+           'reason_evidence': sc.id ~ '/' ~ ('' if _o == 'setup-error'
+                      else 'admission-stderr.txt' if _o == 'admission-rejected'
+                      else 'controller-panics-this-scenario-summary.txt' if _o == 'panic'
+                      else 'isvc-status.txt')
+         }) }}
+
+- name: "{{ _chk_label }} [{{ sc.id }}] | state the reason in the files of steps that did not happen"
+  ansible.builtin.copy:
+    content: "{{ item.content }}"
+    dest: "{{ _ev_dir }}/{{ item.file }}"
+    mode: "0644"
+  loop:
+    - file: deployment-containers.txt
+      content: |
+        No Deployment ({{ _sc.outcome }}): {{ _sc.reason }}
+        See {{ _sc.reason_evidence }}.
+      when: "{{ not (sc.dry_run | default(false)) and _sc.containers | length == 0 }}"
+    - file: request-through-service.txt
+      content: |
+        {% if _sc_req.rc is defined %}
+        exit code: {{ _sc_req.rc }}
+        --- stdout ---
+        {{ _sc_req.stdout }}
+        --- stderr ---
+        {{ _sc_req.stderr }}
+        {% elif _sc.outcome != 'created' %}
+        Not sent: no Deployment ({{ _sc.outcome }}): {{ _sc.reason }}
+        See {{ _sc.reason_evidence }}.
+        {% else %}
+        Not sent: the InferenceService did not become Ready within {{ _chk_timeout }}s: {{ _sc.isvc_status or 'no status' }}
+        {% endif %}
+      when: "{{ sc.request_from | default('') | length > 0 }}"
+  loop_control:
+    label: "{{ item.file }}"
+  when: item.when | bool

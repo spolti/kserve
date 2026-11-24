@@ -1,0 +1,77 @@
+---
+# Shared evidence kit, part 2: writes the evidence of one scenario into _ev_dir
+# (set by evidence/begin.yml) and registers _ev, whose stdout holds one
+# readable line per distinct controller panic that names one of the
+# scenario's objects (empty when there were none), e.g.
+#   TrainedModel ns/name: panic: runtime error: ... at utils.Func (utils.go:92)
+#
+# Expects:
+#   ev_label         short label for task names
+#   ev_objects       objects to dump as YAML, as "kind/name" (namespaced ones
+#                    are read from ev_namespace; kubectl ignores the namespace
+#                    for cluster-scoped kinds)
+#   ev_match         object names a panic line must contain to count against
+#                    this scenario
+#   ev_namespace     namespace of the objects (default: test_namespace)
+#   ev_deploy        Deployment whose containers to list (optional)
+#   ev_pods_selector label selector of pods to list and describe (optional)
+#   ev_isvc          InferenceService to summarize into isvc-status.txt (optional)
+# and these facts, set once by the check:
+#   ev_controller_ns, ev_controller_selector, ev_controller_container
+
+- name: "{{ ev_label }} | collect evidence"
+  ansible.builtin.shell: |
+    d={{ _ev_dir | quote }}
+    ns={{ ev_namespace | default(test_namespace) | quote }}
+    kns={{ ev_controller_ns | quote }}
+    sel={{ ev_controller_selector | quote }}
+    c={{ ev_controller_container | quote }}
+    py="python3 -I {{ role_path | quote }}/files"
+    mkdir -p "$d"
+
+    # Controller: restarts, log since the scenario started, previous container
+    # log only when a restart happened during the scenario.
+    kubectl get pods -n "$kns" -l "$sel" \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[*].restartCount}{"\n"}{end}' \
+      > "$d/controller-restarts-after.txt" 2>&1
+    kubectl logs -n "$kns" -l "$sel" -c "$c" --tail=-1 --prefix \
+      --since-time={{ _ev_since | quote }} > "$d/controller.log" 2>&1
+    if ! cmp -s "$d/controller-restarts-before.txt" "$d/controller-restarts-after.txt"; then
+      for p in $(kubectl get pods -n "$kns" -l "$sel" -o name); do
+        echo "### $p (previous container)" >> "$d/controller-previous.log"
+        kubectl logs -n "$kns" "$p" -c "$c" --previous --tail=-1 >> "$d/controller-previous.log" 2>&1 || true
+      done
+    fi
+    grep -hnE {{ evidence_panic_regex | quote }} "$d/controller.log" "$d/controller-previous.log" \
+      > "$d/controller-panics.txt" || true
+    $py/panic_summary.py "$d/controller-panics.txt" > "$d/controller-panics-summary.txt" 2>&1 || true
+
+    # Objects under test.
+    {% for obj in ev_objects | default([]) %}
+    kubectl get {{ obj | quote }} -n "$ns" -o yaml > "$d/{{ obj | replace('/', '-') }}.yaml" 2>&1 || true
+    {% endfor %}
+    {% if ev_isvc | default('') | length > 0 %}
+    kubectl get inferenceservice {{ ev_isvc | quote }} -n "$ns" -o json 2>&1 \
+      | $py/isvc_status.py > "$d/isvc-status.txt" 2>&1 || true
+    {% endif %}
+    {% if ev_deploy | default('') | length > 0 %}
+    kubectl get deployment {{ ev_deploy | quote }} -n "$ns" \
+      -o jsonpath='{range .spec.template.spec.containers[*]}{.name}{"\t"}{.image}{"\t"}ports={.ports}{"\n"}{end}' \
+      > "$d/deployment-containers.txt" 2>&1 || true
+    {% endif %}
+    {% if ev_pods_selector | default('') | length > 0 %}
+    kubectl get pods -n "$ns" -l {{ ev_pods_selector | quote }} -o wide > "$d/pods.txt" 2>&1 || true
+    kubectl describe pods -n "$ns" -l {{ ev_pods_selector | quote }} > "$d/pods-describe.txt" 2>&1 || true
+    {% endif %}
+    kubectl get events -n "$ns" --sort-by=.lastTimestamp > "$d/events.txt" 2>&1 || true
+
+    # Panics attributed to this scenario: raw lines, then the summary (stdout).
+    : > "$d/controller-panics-this-scenario.txt"
+    {% if ev_match | default([]) | length > 0 %}
+    grep -E {{ ev_match | join('|') | quote }} "$d/controller-panics.txt" > "$d/controller-panics-this-scenario.txt" || true
+    {% endif %}
+    $py/panic_summary.py "$d/controller-panics-this-scenario.txt" > "$d/controller-panics-this-scenario-summary.txt" 2>&1 || true
+    cat "$d/controller-panics-this-scenario-summary.txt"
+  register: _ev
+  changed_when: false
+  failed_when: false

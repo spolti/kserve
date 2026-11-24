@@ -1,0 +1,43 @@
+---
+# Shared evidence kit: ends the whole-check window started by run_begin.yml.
+# Saves the controller log of the whole check and separates the panics that
+# name none of the check's objects: those are not judged by any scenario.
+#
+# Expects ev_run_dir, ev_run_match (object names the scenarios judge), and
+# the ev_controller_* facts.
+# Sets _ev_run: {restarts: "same" or "changed: ...", unattributed: [summary lines]}
+
+- name: "{{ ev_label | default('check') }} | collect run-wide controller evidence"
+  ansible.builtin.shell: |
+    d={{ ev_run_dir | quote }}
+    kns={{ ev_controller_ns | quote }}
+    sel={{ ev_controller_selector | quote }}
+    py="python3 -I {{ role_path | quote }}/files"
+    kubectl logs -n "$kns" -l "$sel" -c {{ ev_controller_container | quote }} --tail=-1 --prefix \
+      --since-time={{ _ev_run_since | quote }} > "$d/controller-full.log" 2>&1
+    grep -hnE {{ evidence_panic_regex | quote }} "$d/controller-full.log" > "$d/controller-panics.txt" || true
+    $py/panic_summary.py "$d/controller-panics.txt" > "$d/controller-panics-summary.txt" 2>&1 || true
+    {% if ev_run_match | default([]) | length > 0 %}
+    grep -vE {{ ev_run_match | join('|') | quote }} "$d/controller-panics.txt" > "$d/controller-panics-unattributed.txt" || true
+    {% else %}
+    cp "$d/controller-panics.txt" "$d/controller-panics-unattributed.txt"
+    {% endif %}
+    $py/panic_summary.py "$d/controller-panics-unattributed.txt" > "$d/controller-panics-unattributed-summary.txt" 2>&1 || true
+    kubectl get pods -n "$kns" -l "$sel" \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[*].restartCount}{"\n"}{end}' \
+      > "$d/controller-restarts-end.txt" 2>&1
+    if cmp -s "$d/controller-restarts-start.txt" "$d/controller-restarts-end.txt"; then
+      echo "same"
+    else
+      echo "changed: $(tr '\n' ' ' < "$d/controller-restarts-start.txt")-> $(tr '\n' ' ' < "$d/controller-restarts-end.txt")"
+    fi
+    cat "$d/controller-panics-unattributed-summary.txt"
+  register: _ev_run_end
+  changed_when: false
+  failed_when: false
+
+- name: "{{ ev_label | default('check') }} | keep run-wide results"
+  ansible.builtin.set_fact:
+    _ev_run:
+      restarts: "{{ (_ev_run_end.stdout_lines | default(['unknown']))[0] | default('unknown') }}"
+      unattributed: "{{ (_ev_run_end.stdout_lines | default([]))[1:] }}"

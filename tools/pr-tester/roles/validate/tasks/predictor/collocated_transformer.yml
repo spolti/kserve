@@ -1,0 +1,46 @@
+---
+# Behavior: the collocated transformer layout, kserve-container followed by
+# transformer-container, must keep working: no panic, and a Deployment with
+# both containers.
+
+- name: Collocated transformer | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Collocated transformer
+
+- name: Collocated transformer | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: kserve-container-then-transformer
+      isvc: cp-collocated
+      containers: "{{ [_cp_http | combine({'name': 'kserve-container'}), _cp_sleep | combine({'name': 'transformer-container'})] }}"
+
+- name: Collocated transformer | record results
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the InferenceService',
+            'result': 'PASS' if _sc.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _sc.panics | length == 0 else _sc.panics[0],
+            'evidence': 'kserve-container-then-transformer/controller-panics-this-scenario-summary.txt'},
+           {'check': 'Deployment has kserve-container and transformer-container',
+            'result': 'PASS' if _sc.containers == 'kserve-container transformer-container' else 'FAIL',
+            'detail': ('Deployment containers: ' ~ _sc.containers) if _sc.outcome == 'created' else ('blocked: no Deployment, the controller panicked (see ' ~ _sc.reason_evidence ~ ')') if _sc.outcome == 'panic' else ('no Deployment: ' ~ _sc.reason),
+            'evidence': 'kserve-container-then-transformer/deployment-containers.txt' if _sc.outcome == 'created' else _sc.reason_evidence}
+         ] }}
+
+- name: Collocated transformer | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/cp-collocated]
+    chk_intro: >-
+      The collocated transformer layout, kserve-container followed by
+      transformer-container, must keep working: no panic, and a Deployment
+      with both containers.
+    chk_scenarios:
+      - id: kserve-container-then-transformer
+        title: kserve-container, then transformer-container
+        shape: "`[kserve-container, transformer-container]`"
+        expect: "no panic; Deployment containers `kserve-container transformer-container`"
+        files: [isvc-status.txt, deployment-containers.txt, controller-panics-this-scenario-summary.txt]

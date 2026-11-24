@@ -1,0 +1,279 @@
+---
+# Behavior: in a Knative pod with the agent sidecar, queue-proxy forwards to
+# the agent (USER_PORT=9081), so its readiness probe (SERVING_READINESS_PROBE)
+# must target the agent port too, as an HTTP GET carrying
+# "K-Network-Probe: queue". The agent's health handler then runs the original
+# probe against the user container: queue-proxy => agent => user container.
+# A probe left on the user container's port lets queue-proxy report ready
+# before the agent listens (connection refused on 9081).
+#
+# Two parts:
+#   serverless-logger  an InferenceService created by the check (logger on, so
+#                      the agent is injected); judged in full, including that
+#                      it becomes Ready with the probe in place
+#   existing-pods      every pod already in the cluster with agent and
+#                      queue-proxy, whatever its runtime, created after the
+#                      current webhook started (older pods were mutated by an
+#                      earlier webhook and are listed, not judged)
+
+- name: Queue-proxy readiness | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Queue-proxy readiness
+
+- name: Queue-proxy readiness | initialize
+  ansible.builtin.set_fact:
+    _aq_name: aq-readiness
+    _aq_dir: "{{ _chk_dir }}/serverless-logger"
+    _aq_adm: {}
+    _aq_wait: {}
+    _aq_ready: {}
+    _aq_judge: {}
+    _aq_error: ""
+
+- name: Queue-proxy readiness [serverless-logger] | start evidence
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: Queue-proxy readiness [serverless-logger]
+    ev_dir: "{{ _aq_dir }}"
+
+- name: Queue-proxy readiness [serverless-logger] | run scenario
+  vars:
+    aq_isvc:
+      name: "{{ _aq_name }}"
+      container: "{{ _cp_http | combine({'name': 'kserve-container'}) }}"
+  block:
+    - name: Queue-proxy readiness [serverless-logger] | write input manifest
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'agent-readiness-isvc.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-isvc.yaml"
+        mode: "0644"
+
+    - name: Queue-proxy readiness [serverless-logger] | apply
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl apply -f input-isvc.yaml > apply-output.txt 2> admission-stderr.txt
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _aq_adm
+      changed_when: true
+      failed_when: false
+
+    # The pod spec is final once the pod exists: the agent injector mutates it
+    # at creation.
+    - name: Queue-proxy readiness [serverless-logger] | wait for a pod (or InvalidSpec, or a controller panic)
+      ansible.builtin.shell: |
+        ns={{ test_namespace | quote }}
+        if [ -n "$(kubectl get pods -n "$ns" -l serving.kserve.io/inferenceservice={{ _aq_name }} -o name 2>/dev/null)" ]; then
+          echo created; exit 0
+        fi
+        ts=$(kubectl get inferenceservice {{ _aq_name }} -n "$ns" \
+               -o jsonpath='{.status.modelStatus.transitionStatus}' 2>/dev/null)
+        if [ "$ts" = InvalidSpec ]; then
+          echo invalidspec; exit 0
+        fi
+        if kubectl logs -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+             -c {{ ev_controller_container | quote }} --tail=-1 --since-time={{ _ev_since | quote }} 2>/dev/null \
+           | grep -E {{ evidence_panic_regex | quote }} | grep -q {{ _aq_name | quote }}; then
+          echo panic; exit 0
+        fi
+        echo waiting
+      register: _aq_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (_chk_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: _aq_wait.stdout != 'waiting'
+      # Running out of retries marks the task failed; a timeout is an outcome.
+      ignore_errors: true
+      when: _aq_adm.rc == 0
+
+    - name: Queue-proxy readiness [serverless-logger] | judge queue-proxy's readiness probe
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        pod=$(kubectl get pods -n {{ test_namespace }} -l serving.kserve.io/inferenceservice={{ _aq_name }} \
+                -o jsonpath='{.items[0].metadata.name}')
+        kubectl get pod "$pod" -n {{ test_namespace }} -o json > pod.json
+        python3 -I {{ role_path | quote }}/files/queue_proxy_readiness.py < pod.json > queue-proxy-readiness.txt
+        head -1 queue-proxy-readiness.txt
+      register: _aq_judge
+      changed_when: false
+      when: (_aq_wait.stdout | default('')) == 'created'
+
+    - name: Queue-proxy readiness [serverless-logger] | wait for the InferenceService to be Ready
+      ansible.builtin.command: >-
+        kubectl wait --for=condition=Ready inferenceservice/{{ _aq_name }}
+        -n {{ test_namespace }} --timeout={{ _chk_timeout }}s
+      register: _aq_ready
+      changed_when: false
+      failed_when: false
+      when: (_aq_wait.stdout | default('')) == 'created'
+
+  rescue:
+    - name: Queue-proxy readiness [serverless-logger] | record setup error
+      ansible.builtin.set_fact:
+        _aq_error: >-
+          {{ ((ansible_failed_task.name | default('')) ~ ': ' ~ (ansible_failed_result.msg | default(''))
+              ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim | regex_replace('\s+', ' ') | truncate(300) }}
+
+  always:
+    - name: Queue-proxy readiness [serverless-logger] | collect evidence
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: Queue-proxy readiness [serverless-logger]
+        ev_objects: ["inferenceservice/{{ _aq_name }}"]
+        ev_match: ["{{ _aq_name }}"]
+        ev_isvc: "{{ _aq_name }}"
+        ev_pods_selector: "serving.kserve.io/inferenceservice={{ _aq_name }}"
+
+- name: Queue-proxy readiness [serverless-logger] | summarize scenario
+  vars:
+    _admitted: "{{ (_aq_adm.rc | default(1)) == 0 }}"
+    _isvc_file: "{{ lookup('file', _aq_dir ~ '/isvc-status.txt', errors='ignore') | default('', true) }}"
+    _isvc_status: "{{ (_isvc_file.splitlines() | first | default('')) if _isvc_file | length > 0 else '' }}"
+    _panics: "{{ _ev.stdout_lines | default([]) }}"
+    _o: >-
+      {{ 'setup-error' if _aq_error | length > 0
+         else 'admission-rejected' if not _admitted | bool
+         else (_aq_wait.stdout | default('timeout') | replace('waiting', 'timeout')) }}
+    _admission: >-
+      {{ _aq_adm.stderr | default('') | trim
+         | regex_replace('^Error from server \([^)]*\): error when (creating|applying) "[^"]*": ', '')
+         | regex_replace('admission webhook "[^"]*" denied the request: ', '')
+         | regex_replace('\s+', ' ') }}
+  ansible.builtin.set_fact:
+    _aq:
+      outcome: "{{ _o }}"
+      ready: "{{ (_aq_ready.rc | default(1)) == 0 }}"
+      judge: "{{ (_aq_judge.stdout | default('{}', true)) | from_json }}"
+      isvc_status: "{{ _isvc_status }}"
+      panics: "{{ _panics }}"
+      reason: >-
+        {{ '' if _o == 'created'
+           else ('setup error: ' ~ _aq_error) if _o == 'setup-error'
+           else ('rejected at admission: ' ~ _admission) if _o == 'admission-rejected'
+           else ('controller panicked: ' ~ (_panics | first | default('see the controller log'))) if _o == 'panic'
+           else ('no pod within ' ~ _chk_timeout ~ 's: ' ~ (_isvc_status or 'no status')) if _o == 'timeout'
+           else (_isvc_status or _o) }}
+      reason_evidence: >-
+        {{ 'serverless-logger/' ~ ('' if _o == 'setup-error'
+           else 'admission-stderr.txt' if _o == 'admission-rejected'
+           else 'controller-panics-this-scenario-summary.txt' if _o == 'panic'
+           else 'isvc-status.txt') }}
+
+- name: Queue-proxy readiness [serverless-logger] | state the reason when no pod was judged
+  ansible.builtin.copy:
+    content: |
+      Not judged: no pod ({{ _aq.outcome }}): {{ _aq.reason }}
+      See {{ _aq.reason_evidence }}.
+    dest: "{{ _aq_dir }}/queue-proxy-readiness.txt"
+    mode: "0644"
+  when: _aq.outcome != 'created'
+
+- name: Queue-proxy readiness [existing-pods] | judge pods already in the cluster
+  when: aq_scan_existing | bool
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/existing-pods') | quote }}
+    mkdir -p "$d"
+    since=$(kubectl get pods -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+              -o jsonpath='{range .items[*]}{.status.startTime}{"\n"}{end}' | sort | tail -1)
+    echo "$since" > "$d/webhook-start.txt"
+    kubectl get pods -A -l serving.kserve.io/inferenceservice -o json > "$d/pods.json"
+    python3 -I {{ role_path | quote }}/files/queue_proxy_readiness.py --list --since "$since" \
+      < "$d/pods.json" > "$d/queue-proxy-readiness.txt"
+    head -1 "$d/queue-proxy-readiness.txt"
+  register: _aq_existing
+  changed_when: false
+  failed_when: false
+
+- name: Queue-proxy readiness | record results
+  vars:
+    _j: "{{ _aq.judge }}"
+    _created: "{{ _aq.outcome == 'created' }}"
+    _blocked: "{{ 'blocked: no pod (see ' ~ _aq.reason_evidence ~ ')' }}"
+    _has_pair: "{{ _j.agent | default(false) and _j.queue_proxy | default(false) }}"
+    _pair_blocked: "{{ 'blocked: no agent next to queue-proxy (see serverless-logger/queue-proxy-readiness.txt)' }}"
+    _file: serverless-logger/queue-proxy-readiness.txt
+    _probe_verdicts: [ok, agent-probe-malformed, no-probe]
+    _existing: >-
+      {{ ((_aq_existing.stdout | default('[]', true)).splitlines() | first | default('[]')) | from_json
+         | rejectattr('pod', 'match', '^' ~ test_namespace ~ '/' ~ _aq_name ~ '-') | selectattr('judged') | list }}
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the InferenceService',
+            'result': 'PASS' if _aq.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _aq.panics | length == 0 else _aq.panics[0],
+            'evidence': 'serverless-logger/controller-panics-this-scenario-summary.txt'},
+           {'check': 'agent sidecar injected next to queue-proxy',
+            'result': 'PASS' if _has_pair | bool else 'FAIL',
+            'detail': ('agent and queue-proxy in the pod; USER_PORT=' ~ _j.user_port_env ~ ', agent --component-port ' ~ _j.component_port)
+                      if _has_pair | bool
+                      else ('no pod (' ~ _aq.outcome ~ '): ' ~ _aq.reason) if not _created | bool
+                      else _j.detail | default('pod not read'),
+            'evidence': _file if _created | bool else _aq.reason_evidence},
+           {'check': 'queue-proxy forwards to the agent (USER_PORT=9081)',
+            'result': 'PASS' if _j.user_port_env | default('') == '9081' else 'FAIL',
+            'detail': ('USER_PORT=' ~ _j.user_port_env) if _has_pair | bool
+                      else _blocked if not _created | bool else _pair_blocked,
+            'evidence': _file},
+           {'check': "queue-proxy's readiness probe targets the agent port, not the user container's port",
+            'result': 'PASS' if _j.verdict | default('') in _probe_verdicts else 'FAIL',
+            'detail': ('on the agent port: ' ~ _j.on_agent_port | join('; ')) if _j.verdict | default('') in ['ok', 'agent-probe-malformed']
+                      else _j.detail if _has_pair | bool
+                      else _blocked if not _created | bool else _pair_blocked,
+            'evidence': _file},
+           {'check': 'the probe on the agent port is an HTTP GET carrying K-Network-Probe: queue',
+            'result': 'PASS' if _j.verdict | default('') in ['ok', 'no-probe'] else 'FAIL',
+            'detail': _j.detail if _j.verdict | default('') in ['ok', 'no-probe', 'agent-probe-malformed']
+                      else ('blocked: no probe on the agent port (see the result above)') if _has_pair | bool
+                      else _blocked if not _created | bool else _pair_blocked,
+            'evidence': _file},
+           {'check': 'InferenceService becomes Ready (queue-proxy => agent => user container)',
+            'result': 'PASS' if _aq.ready | bool else 'FAIL',
+            'detail': 'Ready=True' if _aq.ready | bool
+                      else _blocked if not _created | bool
+                      else ('not Ready within ' ~ _chk_timeout ~ 's: ' ~ (_aq.isvc_status or 'no status')),
+            'evidence': 'serverless-logger/isvc-status.txt' if _created | bool else _aq.reason_evidence}
+         ] }}
+    _aq_existing_judged: "{{ _existing }}"
+
+# One result per judged pod already in the cluster.
+- name: Queue-proxy readiness | record results for pods already in the cluster
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'existing pod ' ~ item.pod ~ ": queue-proxy's readiness probe targets the agent port",
+           'result': 'PASS' if item.verdict in ['ok', 'no-probe'] else 'FAIL',
+           'detail': item.verdict ~ ': ' ~ item.detail,
+           'evidence': 'existing-pods/queue-proxy-readiness.txt'
+         }] }}
+  loop: "{{ _aq_existing_judged }}"
+  loop_control:
+    label: "{{ item.pod }}"
+
+- name: Queue-proxy readiness | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: ["inferenceservice/{{ _aq_name }}"]
+    chk_intro: >-
+      In a Knative pod with the agent sidecar, queue-proxy forwards to the
+      agent (USER_PORT=9081). Its readiness probe must target the agent port
+      too, as an HTTP GET carrying K-Network-Probe: queue, so readiness chains
+      queue-proxy => agent => user container. A probe left on the user
+      container's port lets queue-proxy report ready before the agent listens.
+      Pods already in the cluster with agent and queue-proxy are judged as
+      well when created after the current webhook started
+      (existing-pods/queue-proxy-readiness.txt lists all of them).
+    chk_scenarios:
+      - id: serverless-logger
+        title: Knative InferenceService with the logger (agent injected)
+        shape: "`[kserve-container :8080]` + logger"
+        expect: "probe on :9081, httpGet HTTP with K-Network-Probe: queue; Ready"
+        files: [queue-proxy-readiness.txt, isvc-status.txt]
+      - id: existing-pods
+        title: Pods already in the cluster with agent and queue-proxy
+        shape: any runtime
+        expect: "each judged pod: probe on :9081 (none on the user port)"
+        files: [webhook-start.txt, queue-proxy-readiness.txt]

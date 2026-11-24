@@ -1,0 +1,57 @@
+---
+# Behavior: a CustomPredictor whose containers include none named
+# kserve-container, with a leading transformer-container (the defaulter keeps
+# that name, so the object is stored without a kserve-container), must not
+# crash the controller. Correct handling is either a Deployment with the
+# containers unchanged, or InvalidSpec reported on the InferenceService.
+
+- name: Missing kserve-container | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Missing kserve-container
+
+- name: Missing kserve-container | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: transformer-and-unnamed-predictor
+      isvc: cp-missing
+      containers: "{{ [_cp_http | combine({'name': 'transformer-container'}), _cp_sleep | combine({'name': 'my-predictor'})] }}"
+
+- name: Missing kserve-container | record results
+  vars:
+    _untouched: "{{ _sc.containers == 'transformer-container my-predictor' }}"
+    _invalid: "{{ 'InvalidSpec' in _sc.isvc_status and 'kserve-container' in _sc.isvc_status }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the InferenceService',
+            'result': 'PASS' if _sc.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _sc.panics | length == 0 else _sc.panics[0],
+            'evidence': 'transformer-and-unnamed-predictor/controller-panics-this-scenario-summary.txt'},
+           {'check': 'handled: Deployment with the containers unchanged, or InvalidSpec reported',
+            'result': 'PASS' if (_untouched | bool or _invalid | bool) else 'FAIL',
+            'detail': ('Deployment created with the containers unchanged: ' ~ _sc.containers) if _untouched | bool
+                      else ('reported ' ~ _sc.isvc_status) if _invalid | bool
+                      else ('Deployment created but containers changed: ' ~ _sc.containers) if _sc.outcome == 'created'
+                      else ('blocked: the controller panicked (see ' ~ _sc.reason_evidence ~ ')') if _sc.outcome == 'panic'
+                      else (_sc.outcome ~ ': ' ~ _sc.reason),
+            'evidence': 'transformer-and-unnamed-predictor/deployment-containers.txt' if _sc.outcome == 'created'
+                        else _sc.reason_evidence}
+         ] }}
+
+- name: Missing kserve-container | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/cp-missing]
+    chk_intro: >-
+      A CustomPredictor stored without a container named kserve-container (a
+      leading transformer-container keeps its name) must not crash the
+      controller. controller-runtime recovers reconcile panics, so a panic
+      shows up in the controller log, summarized below, not as a restart.
+    chk_scenarios:
+      - id: transformer-and-unnamed-predictor
+        title: Leading transformer-container, predictor not named kserve-container
+        shape: "`[transformer-container, my-predictor]`"
+        expect: "no panic; a Deployment with the containers unchanged, or InvalidSpec reported on the InferenceService"
+        files: [isvc-status.txt, deployment-containers.txt, controller-panics-this-scenario-summary.txt]

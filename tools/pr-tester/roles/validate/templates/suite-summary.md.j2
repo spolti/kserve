@@ -1,0 +1,33 @@
+# {{ suite_title }}: {{ 'MR !' if pr_source | default('github') == 'gitlab' else 'PR #' }}{{ pr_number }}
+
+- Source: {{ pr_url | default('(unknown)') }}
+- Cluster: {{ cluster_type }}, deployment mode `{{ deployment_mode | default('raw') }}`, test namespace `{{ test_namespace }}`
+- Install types: {{ kserve_install_types | join(', ') }}
+{% if _suite_only | length > 0 %}
+- Selected checks: {{ _suite_only | join(', ') }}
+{% endif %}
+- Written at: {{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}
+
+**{{ _suite_results | selectattr('result', 'equalto', 'PASS') | list | length }} passed, {{ _suite_results | selectattr('result', 'equalto', 'FAIL') | list | length }} failed, {{ _suite_results | selectattr('result', 'equalto', 'SKIP') | list | length }} skipped**
+
+FAIL fails the suite. SKIP: the check cannot run here (reason in the detail).
+
+{% for c in suite_checks %}
+{% set rows = _suite_results | selectattr('group', 'equalto', c.id) | list %}
+{% set report = lookup('fileglob', _suite_dir ~ '/' ~ c.id ~ '/summary.md') %}
+## {{ c.id }}: {{ c.title }}
+
+{% if c.ref is defined %}
+Reference: {{ c.ref }}.
+{% endif %}
+{% if report %}
+Detailed report: [{{ c.id }}/summary.md]({{ c.id }}/summary.md)
+{% endif %}
+
+| Result | Check | Detail | Evidence |
+|--------|-------|--------|----------|
+{% for r in rows %}
+| {{ r.result }} | {{ r.check }} | {{ r.detail | string | regex_replace('\s+', ' ') | replace('|', '\|') }} | {% if r.evidence %}[{{ r.evidence }}]({{ r.evidence }}){% endif %} |
+{% endfor %}
+
+{% endfor %}

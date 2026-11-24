@@ -18,7 +18,9 @@
 #   -e models_to_deploy='["sklearn-iris","xgboost-iris"]'
 #   -e deploy_canary_model=true          (add sklearn canary ISVC with canary revisions)
 #   -e run_ssrf_tests=true               (run HTTP(S) storageUri SSRF admission/runtime checks)
-#   -e run_localmodel_node_gc_tests=true (LocalModelNode GC on node deletion; needs the localmodel install)
+#   -e run_predictor_tests=true          (every predictor check; evidence under <sandbox>/evidence/predictor)
+#   -e run_model_cache_tests=true        (every model cache check; needs the localmodel install)
+#   -e predictor_checks_only=id1,id2     (run a subset of a suite; same for model_cache_checks_only)
 #   -e gitlab_validate_certs=false       (GitLab with an untrusted corporate CA; or set gitlab_ca_path)
 #
 - name: KServe PR Local Test

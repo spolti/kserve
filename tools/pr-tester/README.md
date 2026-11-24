@@ -123,7 +123,12 @@ The GitLab path is read-only: it never comments on, approves or pushes to the MR
 | `--canary` | `-e deploy_canary_model=true` | `false` | Deploy the canary example InferenceService (sklearn with multiple canary revisions) |
 | `--models LIST` | `-e '{"models_to_deploy": [...]}'` | `sklearn-iris` | Models to deploy |
 | `--ssrf-tests` | `-e run_ssrf_tests=true` | `false` | Run the HTTP(S) storageUri SSRF checks (see [SSRF checks](#ssrf-checks)) |
-| `--localmodel-node-gc-tests` | `-e run_localmodel_node_gc_tests=true` | `false` | Run the LocalModelNode GC on node deletion checks (see [LocalModelNode GC checks](#localmodelnode-gc-checks)) |
+| `--predictor-tests` (alias `--custom-predictor-tests`) | `-e run_predictor_tests=true` | `false` | Run every [predictor check](#predictor-checks), with evidence |
+| `--model-cache-tests` (alias `--localmodel-node-gc-tests`) | `-e run_model_cache_tests=true` | `false` | Run every [model cache check](#model-cache-checks), with evidence |
+| `--logger-tests` | `-e run_logger_tests=true` | `false` | Run every [logger check](#logger-checks), with evidence |
+| `--agent-tests` | `-e run_agent_tests=true` | `false` | Run every [agent check](#agent-checks) (serverless mode), with evidence |
+| `--runtime-tests` | `-e run_runtime_tests=true` | `false` | Run every [runtime check](#runtime-checks) inside the deployed InferenceServices, with evidence |
+| — | `-e <suite>_checks_only=id1,id2` (`predictor`, `model_cache`, `logger`, `agent`, `runtime`) | all | Run a subset of a [check suite](#check-suites) |
 
 ### Examples
 
@@ -302,6 +307,7 @@ Post-deployment verification and summary.
 - Lists InferenceService and/or LLMInferenceService resources and their status
 - Optionally runs inference smoke tests (port-forward + HTTP POST to prediction endpoint)
 - Optionally runs the [SSRF checks](#ssrf-checks) (`--ssrf-tests`)
+- Optionally runs the [check suites](#check-suites): predictor (`--predictor-tests`) and model cache (`--model-cache-tests`)
 - Prints a summary with resource status and cleanup instructions
 
 ## Auto-detection
@@ -373,13 +379,103 @@ Checks 8–12 reuse `sklearn-mms` (deployed if the run did not already include i
 
 Checks 5, 6 and 9–11 need public DNS (`nip.io`) and egress from the cluster; check 6 and 11 call `httpbin.org` (set `-e ssrf_redirect_uri=""` to skip). If DNS fails inside the pod, check 5 reports INCONCLUSIVE instead of passing.
 
-## LocalModelNode GC checks
+## Check suites
 
-Checks that deleting a Kubernetes node removes its `LocalModelNode` and the download Jobs it owns, and leaves other nodes' `LocalModelNode`s alone ([kserve#6159](https://github.com/kserve/kserve/issues/6159)). They run only when requested with `--localmodel-node-gc-tests` (`-e run_localmodel_node_gc_tests=true`), and only when the localmodel controller is installed, which `pr_analyze` does for PRs that touch LocalModel code.
+Checks are grouped into suites, and **one flag runs every check of a suite**. A check describes how KServe must behave, not a PR. Any correct outcome passes, and nothing inspects the source code. A check written from one PR review therefore keeps passing on every later tree once the fix is merged. On a tree that still has the bug, it fails.
+
+| Suite | Flag (alias) | Variable | Evidence and report |
+|-------|--------------|----------|---------------------|
+| predictor | `--predictor-tests` (`--custom-predictor-tests`) | `run_predictor_tests` | `<sandbox>/evidence/predictor/summary.md` |
+| model cache | `--model-cache-tests` (`--localmodel-node-gc-tests`) | `run_model_cache_tests` | `<sandbox>/evidence/model_cache/summary.md` |
+| logger | `--logger-tests` | `run_logger_tests` | `<sandbox>/evidence/logger/summary.md` |
+| agent | `--agent-tests` | `run_agent_tests` | `<sandbox>/evidence/agent/summary.md` |
+| runtime | `--runtime-tests` | `run_runtime_tests` | `<sandbox>/evidence/runtime/summary.md` |
 
 ```bash
-./pr-test.sh deploy https://github.com/kserve/kserve/pull/1234 --cluster minikube --localmodel-node-gc-tests
+./pr-test.sh deploy https://github.com/kserve/kserve/pull/1234 --cluster minikube --predictor-tests
+./pr-test.sh deploy https://github.com/kserve/kserve/pull/1234 --cluster minikube --predictor-tests --model-cache-tests
+
+# Only the checks for the behaviors a PR touches
+ansible-playbook deploy-pr.yml -e pr_url=... -e run_predictor_tests=true \
+  -e predictor_checks_only=missing-kserve-container,unnamed-first-predictor
 ```
+
+How a suite runs (`roles/validate/tasks/run_suite.yml`):
+
+- Every enabled check runs, even after another one failed. When all suites are done, the play fails if any check failed.
+- A check that cannot run here is reported as **SKIP** with the reason: disabled, not selected by `<suite>_checks_only`, needs raw (or serverless) mode, or needs an install type this run does not have.
+- Each check writes its evidence to `<sandbox>/evidence/<suite>/<check-id>/` along with its own `summary.md`. That report has a results table and a **What happened** section that shows the key evidence of each scenario inline: admission message, InferenceService status, Deployment containers, controller panics. The suite's `summary.md` is the index: every result, grouped by check, linked to its evidence and to the check's report.
+- The console shows the same PASS / FAIL / SKIP list, with the evidence path for each result.
+- Evidence stays after cleanup.
+
+The registries (`predictor_checks`, `model_cache_checks`, `logger_checks`, `agent_checks`, `runtime_checks`) are in `roles/validate/defaults/main.yml`.
+
+### Adding a check
+
+1. Name it after the behavior, not the PR, and write the expectation so that every correct implementation passes.
+2. Write the task file under `roles/validate/tasks/<suite>/`. It receives `suite_check` (its registry entry) and `suite_check_dir` (its evidence directory, already created). Predictor checks start with `predictor/frame_begin.yml` and end with `predictor/frame_end.yml`, which handle the precheck, the run-wide controller results, cleanup, `summary.md` and the hand-off. For each InferenceService they call `predictor/isvc_scenario.yml`, which sets `_sc` (outcome, containers, target port, readiness, InferenceService status, panics). See `missing_kserve_container.yml` for the smallest example.
+3. Results are `{check, result: PASS|FAIL, detail, evidence}` with `evidence` relative to the check directory. Put the observed fact in `detail` (the status message, the container list, the panic line), not the step the check was on. Never call `fail` from a check.
+4. Outside the predictor frame, use the evidence kit directly. Set the `ev_controller_ns`, `ev_controller_selector` and `ev_controller_container` facts, call `tasks/evidence/begin.yml` before each scenario and `tasks/evidence/collect.yml` in its `always:`. `collect.yml` saves the controller log since the scenario started, restart counts, panic lines with a readable summary (`files/panic_summary.py`, registered as `_ev.stdout`), `isvc-status.txt` (`files/isvc_status.py`), object YAML, pods and events.
+5. Add the entry to the suite registry: `id`, `title`, `tasks`, and optionally `raw_only`, `serverless_only`, `needs_install`, `enabled`.
+
+## Predictor checks
+
+CustomPredictor container handling. All of them run in raw mode only and need the kserve install. controller-runtime recovers reconcile panics, so the controller pod usually keeps running: panics are found in the controller log, summarized as `Kind ns/name: panic: ... at func (file.go:line)`, and attributed to a scenario by the object name.
+
+| Check id | `spec.predictor.containers` | Passes when |
+|----------|-----------------------------|-------------|
+| `missing-kserve-container` | `[transformer-container, my-predictor]` | no panic, and either a Deployment with the containers unchanged or InvalidSpec reported on the InferenceService |
+| `unnamed-first-predictor` | `[my-predictor, sidecar]` | no panic, and a Deployment `my-predictor sidecar` or `kserve-container sidecar` (the defaulter may rename the first container) |
+| `sidecar-before-kserve-container` | `[sidecar (port 9000), kserve-container (port 8080)]` | no panic; Deployment containers `sidecar kserve-container`; Service `targetPort` 8080; Ready and HTTP 200 through the Service |
+| `trainedmodel-without-kserve-container` | TrainedModel on an ISVC `[transformer-container, my-predictor]` | no panic for either object; `MemoryResourceAvailable=False` |
+| `defaulter-no-duplicate-names` | `[<unnamed>, kserve-container]`, server-side dry-run | never admitted with two `kserve-container`s; a rejection at admission passes (the message is recorded) |
+| `transformer-storage-uri-rejected` | `[transformer-container (STORAGE_URI), my-predictor]` | rejected at admission with `storage uri should not be specified in transformer container` |
+| `collocated-transformer` | `[kserve-container, transformer-container]` | no panic; Deployment containers `kserve-container transformer-container` |
+
+Every predictor check also records the precheck that the controller image is the PR build, plus two run-wide results: no panic naming anything other than the check's own objects, and no controller restart.
+
+Each scenario directory holds the manifest applied (`input-isvc.yaml`), the objects read back, `isvc-status.txt`, `deployment-containers.txt`, `pods*.txt`, `events.txt`, `request-through-service.txt` where a request is sent, `admitted-isvc.json` / `admission-stderr.txt` / `containers-after-defaulting.txt` for admission, and the controller evidence (`controller.log` since the scenario started, `controller-panics*.txt` with their `-summary.txt`, restart counts). The check directory adds `controller-image.txt`, `controller-full.log`, `controller-panics-summary.txt`, `controller-panics-unattributed-summary.txt` and the restart counts for the whole check. The cluster objects are deleted unless `-e cp_cleanup=false`.
+
+Tunables: `cp_timeout`, `cp_cleanup`, `cp_image`, `cp_container_resources`, `cp_tm_storage_uri`.
+
+## Logger checks
+
+Inference logger behavior, raw mode only, kserve install. Each check deploys an event sink (a pod that prints every CloudEvent it receives) and an InferenceService whose test predictor answers `POST /ok` with 200 and `POST /reject` with 422; its logger (`mode: all`) points at the sink. Requests are sent from the sink pod through the predictor Service, so they pass through the logger sidecar (the `agent` container the pod webhook injects). Each request carries a unique marker, and the events carrying it are read from the sink log. The logger runs in the agent image: PRs that touch `pkg/logger` or `cmd/agent` get it built and deployed automatically.
+
+| Check id | Logger spec | Passes when |
+|----------|-------------|-------------|
+| `logger-default-responses` | `mode: all` | agent injected; 200 → request and response events, no `statuscode` attribute; 422 reaches the client, request event only |
+| `logger-log-all-responses` | `mode: all`, `logAllResponses: true` | field stored on the InferenceService; agent started with `--log-all-responses=true`; 200 → response event with `ce-statuscode: 200`; 422 reaches the client and its response event has `ce-statuscode: 422` and the 422 body |
+
+The predictor frame adds the controller precheck and the run-wide controller results. Each scenario directory holds the predictor scenario files plus `input-sink.yaml`, `sink-rollout.txt`, `pod-agent.txt` (pod containers, agent image and args), `stored-logger.txt`, `<request>-client.txt` (status and body the client got), `<request>-events.txt` (the events carrying the request's marker, with their `ce-type`, `ce-id`, `ce-statuscode` and body) and `sink.log`.
+
+Tunables: `lg_event_timeout`, `lg_response_wait`, `lg_reject_message`, `lg_predictor_script`, `lg_sink_script`, plus the `cp_*` ones.
+
+## Agent checks
+
+Agent sidecar behavior. Serverless mode only (`--mode serverless`): queue-proxy exists only there.
+
+| Check id | Passes when |
+|----------|-------------|
+| `queue-proxy-readiness-targets-agent` | With the agent injected (logger on), queue-proxy's `USER_PORT` is 9081 and its readiness probe targets the agent port (9081) as an HTTP GET with `K-Network-Probe: queue`, not the user container's port; the InferenceService still becomes Ready. Also judges pods already deployed with agent + queue-proxy (any runtime) created after the current webhook started. |
+
+Tunables: `aq_logger_url`, `aq_scan_existing`.
+
+## Runtime checks
+
+KServe Python SDK behavior inside already deployed InferenceServices, any Python runtime. Nothing is created in the cluster: the check picks one Running predictor pod per `kserve-container` image among the Ready InferenceServices in the test namespace (`targets.txt` lists the others and why), and runs a probe in a separate Python process inside that container. The running server is not touched. By default (`rt_sdk_source: tree`) the probe uses `python/kserve/kserve` from the tree under test, copied into the pod's `/tmp`, because SDK-only PRs do not rebuild the runtime images; `image` tests the SDK installed in the image. Containers without Python are SKIP.
+
+| Check id | Passes when |
+|----------|-------------|
+| `sync-predict-slow-warning` | An inline sync predict over the threshold logs one warning (model, handler, elapsed, threshold) per interval; fast and async calls do not; threshold 0 disables it, interval 0 warns every time; invalid settings raise `ValueError`; results and exceptions are unchanged. |
+
+Needs `tar` where Ansible runs and a writable `/tmp` in the runtime container. Tunables: `rt_isvcs`, `rt_max_isvcs`, `rt_sdk_source`, `rt_probe_delay_s`, `rt_exec_timeout`.
+
+## Model cache checks
+
+### localmodel-node-gc
+
+Checks that deleting a Kubernetes node removes its `LocalModelNode` and the download Jobs it owns, and leaves other nodes' `LocalModelNode`s alone ([kserve#6159](https://github.com/kserve/kserve/issues/6159)). It needs the localmodel controller, which `pr_analyze` installs for PRs that touch LocalModel code; without it the check is reported as SKIP.
 
 The checks create **fake Node objects** (no kubelet), so they run on any cluster, including single-node minikube and shared OpenShift, without removing real nodes; the controller reacts to the Node object being deleted. The fake nodes are cordoned and tainted so real workloads never land on them. Each scenario uses two of them: `gone`, which is deleted, and `keep`, the negative control.
 
@@ -397,7 +493,15 @@ For each scenario, after the `gone` node's `LocalModelNode` appears, a Job contr
 
 The fake nodes have no localmodel agent, so the agent never creates real download Jobs for them; the owned Job stands in for one. On a build without the fix, checks 1 and 2 fail in every scenario. Scenario b can pass on such a build only if some unrelated reconcile of that cache happens to run the cleanup.
 
-Tunables in `roles/validate/defaults/main.yml`: `lmn_gc_timeout`, `lmn_gc_cleanup`, `lmn_gc_storage_class`, `lmn_gc_scenarios` (set `enabled: false` on one to skip it). Creating Node objects needs cluster-admin.
+Each scenario also asserts that the localmodel controller logged no panic naming the scenario's objects.
+
+Evidence goes to `<sandbox>/evidence/model_cache/localmodel-node-gc/`: `controller-image.txt`, `summary.md`, and one `scenario-<id>/` directory per scenario with:
+
+- the manifests applied (`input-node-*.yaml`, `input-nodegroup-*.yaml`, `input-cache.yaml`, `input-job.yaml`)
+- the state right before the node is deleted (`before-nodes.txt`, `before-localmodelnodes.yaml`, `before-job.yaml`, `before-job-pod.txt`) and after (`after-localmodelnode-gone.txt` and `after-job.txt`, which should show `NotFound`; `after-localmodelnode-keep.yaml`, which should show the object), with timestamps in `node-deleted-at.txt` and `after-taken-at.txt`
+- the cache and node group YAML, `events.txt`, and the localmodel controller log, restarts and panic lines
+
+Tunables: `lmn_gc_timeout`, `lmn_gc_cleanup`, `lmn_gc_storage_class`, `lmn_gc_scenarios` (set `enabled: false` on one to skip it). Creating Node objects needs cluster-admin.
 
 ## Available Images
 

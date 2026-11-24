@@ -1,0 +1,78 @@
+---
+# Behavior: with the inference logger enabled (mode all) and logAllResponses
+# not set, a 200 response produces a request and a response event, the
+# response event has no statuscode attribute, and a non-200 response produces
+# only the request event while the client still receives the predictor's
+# status.
+
+- name: Logger default responses | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Logger default responses
+
+- name: Logger default responses | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/logger/logger_scenario.yml"
+  vars:
+    lgs:
+      id: logger-default
+      isvc: lg-default
+      sink: lg-default-sink
+      requests:
+        - {id: ok-200, path: /ok}
+        - {id: reject-422, path: /reject}
+
+- name: Logger default responses | record results
+  vars:
+    _ok: "{{ _lg.obs['ok-200'] | default({}) }}"
+    _rj: "{{ _lg.obs['reject-422'] | default({}) }}"
+    _blocked: "{{ 'blocked: no requests sent (see ' ~ _lg.root_evidence ~ ')' }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'InferenceService with the logger is Ready, with the logger sidecar (agent) injected',
+            'result': 'PASS' if (_lg.ok | bool and _lg.agent.present) else 'FAIL',
+            'detail': _lg.root if not _lg.ok | bool
+                      else ('agent image: ' ~ _lg.agent.image) if _lg.agent.present
+                      else ('Ready, but the pod has no agent container: ' ~ (_lg.agent.containers | default([]) | join(' '))),
+            'evidence': _lg.root_evidence if not _lg.ok | bool else 'logger-default/pod-agent.txt'},
+           {'check': '200: request and response events logged',
+            'result': 'PASS' if (_ok.request | default(false) and _ok.response | default(false)) else 'FAIL',
+            'detail': _blocked if not _lg.ok | bool
+                      else ('client got ' ~ _ok.status ~ '; request event: ' ~ ('yes' if _ok.request else 'no')
+                            ~ ', response event: ' ~ ('yes' if _ok.response else 'no')),
+            'evidence': _lg.root_evidence if not _lg.ok | bool else _ok.events_evidence},
+           {'check': '200: response event has no statuscode attribute (events unchanged while logAllResponses is unset)',
+            'result': 'PASS' if (_ok.response | default(false) and not _ok.statuscode) else 'FAIL',
+            'detail': _blocked if not _lg.ok | bool
+                      else 'blocked: no response event (see the 200 result above)' if not _ok.response
+                      else ('no statuscode attribute' if not _ok.statuscode else 'ce-statuscode: ' ~ _ok.statuscode),
+            'evidence': _lg.root_evidence if not _lg.ok | bool else _ok.events_evidence},
+           {'check': '422: the client receives the 422 through the logger',
+            'result': 'PASS' if _rj.status | default('') == '422' else 'FAIL',
+            'detail': _blocked if not _lg.ok | bool else ('client got ' ~ (_rj.status or 'no status') ~ ': ' ~ _rj.body),
+            'evidence': _lg.root_evidence if not _lg.ok | bool else _rj.client_evidence},
+           {'check': '422: request event logged, no response event (only 200 responses are logged by default)',
+            'result': 'PASS' if (_rj.request | default(false) and not _rj.response | default(false)) else 'FAIL',
+            'detail': _blocked if not _lg.ok | bool
+                      else ('request event: ' ~ ('yes' if _rj.request else 'no') ~ ', response event: '
+                            ~ (('yes, ce-statuscode ' ~ (_rj.statuscode or 'unset')) if _rj.response else 'no')),
+            'evidence': _lg.root_evidence if not _lg.ok | bool else _rj.events_evidence}
+         ] }}
+
+- name: Logger default responses | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/lg-default, deployment/lg-default-sink, service/lg-default-sink]
+    chk_intro: >-
+      With the inference logger enabled (mode all) and logAllResponses not
+      set, a 200 response produces a request event and a response event, and
+      the response event carries no statuscode attribute. A non-200 response
+      produces only the request event; the client still receives the
+      predictor's status. Requests go through the predictor Service, so they
+      pass through the logger sidecar; a sink records every CloudEvent.
+    chk_scenarios:
+      - id: logger-default
+        title: Logger enabled, logAllResponses not set
+        shape: "predictor answers `/ok` with 200 and `/reject` with 422; logger → event sink"
+        expect: "200: request + response events, no statuscode; 422: client gets 422, request event only"
+        files: [pod-agent.txt, ok-200-events.txt, reject-422-client.txt, reject-422-events.txt]

@@ -1,0 +1,117 @@
+---
+# Behavior: the predictor logger accepts logAllResponses: true. The logger
+# sidecar then logs a response event for every response, whatever its status,
+# and stamps it with a statuscode extension attribute. A 422 from the
+# predictor reaches the client unchanged and its response event carries
+# statuscode 422 and the 422 body.
+
+- name: Logger logAllResponses | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Logger logAllResponses
+
+- name: Logger logAllResponses | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/logger/logger_scenario.yml"
+  vars:
+    lgs:
+      id: log-all-responses
+      isvc: lg-all-responses
+      sink: lg-all-responses-sink
+      logger: {logAllResponses: true}
+      requests:
+        - {id: ok-200, path: /ok}
+        - {id: reject-422, path: /reject}
+
+# A CRD without the field would prune it: read back what was stored.
+- name: Logger logAllResponses | read the stored logger spec
+  ansible.builtin.shell: |
+    f={{ (_chk_dir ~ '/log-all-responses/stored-logger.txt') | quote }}
+    {
+      echo "spec.predictor.logger as stored by the API server:"
+      kubectl get inferenceservice lg-all-responses -n {{ test_namespace | quote }} \
+        -o jsonpath='{.spec.predictor.logger}' 2>&1
+      echo
+    } > "$f"
+    kubectl get inferenceservice lg-all-responses -n {{ test_namespace | quote }} \
+      -o jsonpath='{.spec.predictor.logger.logAllResponses}' 2>/dev/null
+  register: _lg_stored
+  changed_when: false
+  failed_when: false
+  when: _lg.sc.admitted | bool
+
+- name: Logger logAllResponses | record results
+  vars:
+    _sc_: "{{ _lg.sc }}"
+    _stored: "{{ (_lg_stored.stdout | default('') | trim) == 'true' }}"
+    _accepted: "{{ _sc_.admitted | bool and _stored | bool }}"
+    _ok: "{{ _lg.obs['ok-200'] | default({}) }}"
+    _rj: "{{ _lg.obs['reject-422'] | default({}) }}"
+    _not_accepted: "blocked: logAllResponses was not accepted (see the first result)"
+    _blocked: "{{ _not_accepted if not _accepted | bool else 'blocked: no requests sent (see ' ~ _lg.root_evidence ~ ')' }}"
+    _blocked_ev: "{{ 'log-all-responses/admission-stderr.txt' if not _sc_.admitted | bool
+                     else 'log-all-responses/stored-logger.txt' if not _stored | bool
+                     else _lg.root_evidence }}"
+    _go: "{{ _accepted | bool and _lg.ok | bool }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'logAllResponses: true is accepted and kept on the InferenceService',
+            'result': 'PASS' if _accepted | bool else 'FAIL',
+            'detail': ('rejected at admission: ' ~ _sc_.admission) if not _sc_.admitted | bool
+                      else 'stored with logAllResponses: true' if _stored | bool
+                      else 'admitted, but the stored InferenceService has no logAllResponses (the CRD does not know the field and pruned it)',
+            'evidence': 'log-all-responses/admission-stderr.txt' if not _sc_.admitted | bool
+                        else 'log-all-responses/stored-logger.txt'},
+           {'check': 'InferenceService with the logger is Ready, with the logger sidecar (agent) injected',
+            'result': 'PASS' if (_lg.ok | bool and _lg.agent.present) else 'FAIL',
+            'detail': _not_accepted if not _sc_.admitted | bool
+                      else _lg.root if not _lg.ok | bool
+                      else ('agent image: ' ~ _lg.agent.image) if _lg.agent.present
+                      else ('Ready, but the pod has no agent container: ' ~ (_lg.agent.containers | default([]) | join(' '))),
+            'evidence': _blocked_ev if not _sc_.admitted | bool
+                        else _lg.root_evidence if not _lg.ok | bool
+                        else 'log-all-responses/pod-agent.txt'},
+           {'check': 'logger sidecar started with --log-all-responses=true',
+            'result': 'PASS' if (_go | bool and '--log-all-responses=true' in _lg.agent.args) else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('agent args: ' ~ (_lg.agent.args | join(' ')) if _lg.agent.present else 'no agent container'),
+            'evidence': _blocked_ev if not _go | bool else 'log-all-responses/pod-agent.txt'},
+           {'check': '200: response event logged with statuscode 200',
+            'result': 'PASS' if (_go | bool and _ok.response and _ok.statuscode == '200') else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('client got ' ~ _ok.status ~ '; response event: '
+                            ~ (('yes, ce-statuscode ' ~ (_ok.statuscode or 'unset')) if _ok.response else 'no')),
+            'evidence': _blocked_ev if not _go | bool else _ok.events_evidence},
+           {'check': '422: the client receives the 422 through the logger',
+            'result': 'PASS' if (_go | bool and _rj.status == '422') else 'FAIL',
+            'detail': _blocked if not _go | bool else ('client got ' ~ (_rj.status or 'no status') ~ ': ' ~ _rj.body),
+            'evidence': _blocked_ev if not _go | bool else _rj.client_evidence},
+           {'check': "422: response event logged with statuscode 422 and the predictor's 422 body",
+            'result': 'PASS' if (_go | bool and _rj.response and _rj.statuscode == '422'
+                                 and lg_reject_message in _rj.response_body) else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('request event: ' ~ ('yes' if _rj.request else 'no') ~ ', response event: '
+                            ~ (('yes, ce-statuscode ' ~ (_rj.statuscode or 'unset') ~ ', body '
+                                ~ ('has' if lg_reject_message in _rj.response_body else 'lacks')
+                                ~ ' the 422 message') if _rj.response else 'no')),
+            'evidence': _blocked_ev if not _go | bool else _rj.events_evidence}
+         ] }}
+
+- name: Logger logAllResponses | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/lg-all-responses, deployment/lg-all-responses-sink, service/lg-all-responses-sink]
+    chk_intro: >-
+      The predictor logger accepts logAllResponses: true. The logger sidecar
+      is then started with --log-all-responses=true and logs a response
+      event for every response, whatever its status, stamped with a
+      statuscode extension attribute. A 422 from the predictor reaches the
+      client unchanged, and its response event carries statuscode 422 and
+      the 422 body. Requests go through the predictor Service, so they pass
+      through the logger sidecar; a sink records every CloudEvent.
+    chk_scenarios:
+      - id: log-all-responses
+        title: Logger enabled with logAllResponses true
+        shape: "predictor answers `/ok` with 200 and `/reject` with 422; logger (logAllResponses: true) → event sink"
+        expect: "field stored; agent has --log-all-responses=true; 200 and 422 response events with ce-statuscode 200 / 422"
+        files: [admission-stderr.txt, stored-logger.txt, pod-agent.txt, ok-200-events.txt, reject-422-client.txt, reject-422-events.txt]

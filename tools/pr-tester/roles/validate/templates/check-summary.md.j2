@@ -1,0 +1,75 @@
+{# Report of one suite check. Facts set by the check:
+   _chk_title, _chk_intro (markdown), _chk_dir, _chk_results,
+   _chk_scenarios ({id, title, shape, expect, files}), _ev_run_image, _ev_run. #}
+# {{ _chk_title }}: {{ 'MR !' if pr_source | default('github') == 'gitlab' else 'PR #' }}{{ pr_number }}
+
+- Source: {{ pr_url | default('(unknown)') }}
+- Controller: `{{ _ev_run_image | default('') | replace('\n', '; ') }}`
+- Cluster: {{ cluster_type }}, test namespace `{{ test_namespace }}`
+- Written at: {{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}
+
+**{% for r in ['PASS', 'FAIL'] %}{{ _chk_results | selectattr('result', 'equalto', r) | list | length }} {{ r | lower }}{{ ', ' if not loop.last }}{% endfor %}**
+
+{{ _chk_intro }}
+
+## Results
+
+| Result | Check | Detail | Evidence |
+|--------|-------|--------|----------|
+{% for r in _chk_results %}
+| {{ r.result }} | {{ r.check }} | {{ r.detail | string | regex_replace('\s+', ' ') | replace('|', '\|') }} | [{{ r.evidence }}]({{ r.evidence }}) |
+{% endfor %}
+
+## What happened
+
+{% for s in _chk_scenarios %}
+### {{ s.id }}: {{ s.title }}
+
+- Input: {{ s.shape }}
+- Expected: {{ s.expect }}
+
+{% for f in s.files %}
+{% set content = lookup('file', _chk_dir ~ '/' ~ s.id ~ '/' ~ f, errors='ignore') | default('', true) %}
+{% if content | trim | length == 0 %}
+`{{ s.id }}/{{ f }}` (empty)
+
+{% else %}
+`{{ s.id }}/{{ f }}`
+```
+{{ (content.splitlines()[:25] | join('\n')) }}
+{% if content.splitlines() | length > 25 %}
+... ({{ content.splitlines() | length - 25 }} more lines in the file)
+{% endif %}
+```
+
+{% endif %}
+{% endfor %}
+{% endfor %}
+{% if _ev_run is defined %}
+### Whole check
+
+`controller-panics-unattributed-summary.txt` (panics that name none of the check's objects){% if _ev_run.unattributed | length == 0 %}: none{% endif %}
+
+{% if _ev_run.unattributed | length > 0 %}
+```
+{{ _ev_run.unattributed | join('\n') }}
+```
+{% endif %}
+
+Controller restarts during the check: {{ _ev_run.restarts }}
+
+`controller-panics-summary.txt` has every panic of the check, `controller-full.log` the whole log.
+{% endif %}
+
+## Files
+
+Each scenario directory holds the manifest applied (`input-*.yaml`), the
+objects read back (`inferenceservice-*.yaml`, `deployment-*.yaml`,
+`service-*.yaml`, `trainedmodel-*.yaml`), `isvc-status.txt`,
+`deployment-containers.txt`, `pods*.txt`, `events.txt`, and the controller
+evidence: `log-window-start.txt`, `controller.log` (since the scenario
+started), `controller-restarts-{before,after}.txt`, `controller-panics.txt`,
+`controller-panics-this-scenario.txt` with its readable
+`controller-panics-this-scenario-summary.txt` (empty means no panic).
+Dry-run scenarios also have `admitted-isvc.json`, `admission-stderr.txt` and
+`containers-after-defaulting.txt`.

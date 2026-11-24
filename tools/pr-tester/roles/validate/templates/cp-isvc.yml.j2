@@ -1,0 +1,23 @@
+{# CustomPredictor InferenceService for the predictor checks (predictor/isvc_scenario.yml).
+   cp_isvc.containers is the container list under test, verbatim;
+   cp_isvc.logger, when set, is the predictor's logger spec. #}
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: {{ cp_isvc.name }}
+  namespace: {{ test_namespace }}
+  annotations:
+    # Legacy value, accepted before and after the rename to Standard.
+    serving.kserve.io/deploymentMode: RawDeployment
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+    kserve-pr-tester/pr: "{{ pr_number }}"
+    kserve-pr-tester/check: custom-predictor
+spec:
+  predictor:
+{% if cp_isvc.logger %}
+    logger:
+      {{ cp_isvc.logger | to_nice_yaml(indent=2) | indent(6) | trim }}
+{% endif %}
+    containers:
+      {{ cp_isvc.containers | to_nice_yaml(indent=2) | indent(6) | trim }}

@@ -1,0 +1,67 @@
+---
+# Behavior: when kserve-container is not the first container, the reconciler
+# must keep the other containers and put the predictor where it belongs, and
+# the Service must target kserve-container's port. The InferenceService must
+# become Ready and answer through its Service.
+
+- name: Sidecar before kserve-container | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Sidecar before kserve-container
+
+- name: Sidecar before kserve-container | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: sidecar-first
+      isvc: cp-sidecar-first
+      containers: >-
+        {{ [_cp_sleep | combine({'name': 'sidecar', 'ports': [{'name': 'sidecar', 'containerPort': 9000, 'protocol': 'TCP'}]}),
+            _cp_http | combine({'name': 'kserve-container'})] }}
+      wait_ready: true
+      request_from: sidecar
+
+- name: Sidecar before kserve-container | record results
+  vars:
+    _created: "{{ _sc.outcome == 'created' }}"
+    _blocked: "{{ 'blocked: no Deployment (see ' ~ _sc.reason_evidence ~ ')' }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the InferenceService',
+            'result': 'PASS' if _sc.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _sc.panics | length == 0 else _sc.panics[0],
+            'evidence': 'sidecar-first/controller-panics-this-scenario-summary.txt'},
+           {'check': 'Deployment keeps the sidecar, with kserve-container in place',
+            'result': 'PASS' if _sc.containers == 'sidecar kserve-container' else 'FAIL',
+            'detail': ('Deployment containers: ' ~ _sc.containers) if _created | bool else ('blocked: no Deployment, the controller panicked (see ' ~ _sc.reason_evidence ~ ')') if _sc.outcome == 'panic' else ('no Deployment: ' ~ _sc.reason),
+            'evidence': 'sidecar-first/deployment-containers.txt' if _created | bool else _sc.reason_evidence},
+           {'check': "Service targets kserve-container's port 8080, not the sidecar's 9000",
+            'result': 'PASS' if _sc.target_port == '8080' else 'FAIL',
+            'detail': (('targetPort: ' ~ _sc.target_port) if _sc.target_port else 'no Service')
+                      ~ ('' if _created | bool else ' (no Deployment backs it: ' ~ _sc.outcome ~ ')'),
+            'evidence': 'sidecar-first/service-cp-sidecar-first-predictor.yaml'},
+           {'check': 'InferenceService is Ready and answers through its Service',
+            'result': 'PASS' if _sc.request_ok | bool else 'FAIL',
+            'detail': (_sc.request or 'no response') if _sc.ready | bool
+                      else _blocked if not _created | bool
+                      else ('not Ready within ' ~ _chk_timeout ~ 's: ' ~ (_sc.isvc_status or 'no status')),
+            'evidence': 'sidecar-first/request-through-service.txt' if _sc.ready | bool
+                        else _sc.reason_evidence if not _created | bool
+                        else 'sidecar-first/isvc-status.txt'}
+         ] }}
+
+- name: Sidecar before kserve-container | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/cp-sidecar-first]
+    chk_intro: >-
+      kserve-container does not have to be the first container. The reconciler
+      must keep the sidecar, the Service must target kserve-container's port,
+      and the InferenceService must become Ready and answer.
+    chk_scenarios:
+      - id: sidecar-first
+        title: Sidecar before kserve-container
+        shape: "`[sidecar (port 9000), kserve-container (port 8080)]`"
+        expect: "Deployment containers `sidecar kserve-container`, Service targetPort 8080, Ready and HTTP 200 through the Service"
+        files: [isvc-status.txt, deployment-containers.txt, request-through-service.txt, controller-panics-this-scenario-summary.txt]

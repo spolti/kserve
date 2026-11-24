@@ -1,0 +1,135 @@
+---
+# Probes one deployed predictor (rt_target: {isvc, pod, image}) for the slow
+# synchronous predict warning. See sync_predict_slow_warning.yml.
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | prepare"
+  ansible.builtin.set_fact:
+    _rt_id: "{{ rt_target.isvc }}"
+    _rt_dir: "{{ _chk_dir }}/{{ rt_target.isvc }}"
+    _rt_exec: "kubectl exec -i -n {{ test_namespace }} {{ rt_target.pod }} -c kserve-container --"
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | create evidence directory"
+  ansible.builtin.file:
+    path: "{{ _rt_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | record the target"
+  ansible.builtin.shell: |
+    d={{ _rt_dir | quote }}
+    printf 'InferenceService: %s\npod: %s\nkserve-container image: %s\n' \
+      {{ rt_target.isvc | quote }} {{ rt_target.pod | quote }} {{ rt_target.image | quote }} > "$d/target.txt"
+    kubectl get inferenceservice {{ rt_target.isvc | quote }} -n {{ test_namespace }} -o yaml \
+      > "$d/inferenceservice-{{ rt_target.isvc }}.yaml" 2>&1 || true
+  changed_when: false
+
+# No shell in the image is assumed: distroless runtimes have only python.
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | find Python and the installed kserve"
+  ansible.builtin.shell: |
+    d={{ _rt_dir | quote }}
+    for py in python3 python; do
+      if out=$({{ _rt_exec }} "$py" -c 'import sys; print(sys.executable, sys.version.split()[0])' 2>&1); then
+        inst=$({{ _rt_exec }} "$py" -c 'import kserve, os; print(os.path.dirname(kserve.__file__))' 2>&1 | tail -1)
+        printf 'python: %s\ninstalled kserve: %s\n' "$out" "$inst" > "$d/python.txt"
+        echo "$py"; exit 0
+      fi
+      last="$out"
+    done
+    printf 'No Python interpreter in kserve-container (tried python3, python): %s\n' "$last" > "$d/python.txt"
+    echo none
+  register: _rt_py
+  changed_when: false
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | not a Python runtime"
+  when: _rt_py.stdout_lines[-1] == 'none'
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': _rt_id ~ ': slow inline sync predict warning', 'result': 'SKIP',
+           'detail': 'not applicable: kserve-container (' ~ rt_target.image ~ ') has no Python interpreter, so it does not run the KServe Python SDK',
+           'evidence': _rt_id ~ '/python.txt'
+         }] }}
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | run the probe"
+  when: _rt_py.stdout_lines[-1] != 'none'
+  ansible.builtin.shell: |
+    set -o pipefail
+    d={{ _rt_dir | quote }}
+    py={{ _rt_py.stdout_lines[-1] | quote }}
+    {% if rt_sdk_source == 'tree' %}
+    if ! tar -C {{ (source_dir ~ '/python/kserve') | quote }} --exclude=__pycache__ -czf - kserve \
+         | {{ _rt_exec }} "$py" -c "import sys, tarfile; tarfile.open(fileobj=sys.stdin.buffer, mode='r|gz').extractall('{{ _rt_sdk_dir }}')" \
+           > "$d/sdk-copy.txt" 2>&1; then
+      { echo "Could not copy the SDK under test into the pod:"; cat "$d/sdk-copy.txt"; } > "$d/probe-stderr.txt"
+      echo '{"setup_error": "could not copy the SDK under test into the pod (see probe-stderr.txt)"}' > "$d/probe.json"
+      exit 0
+    fi
+    echo "copied {{ source_dir }}/python/kserve/kserve to {{ _rt_sdk_dir }}/kserve" >> "$d/sdk-copy.txt"
+    {% endif %}
+    {{ _rt_exec }} "$py" -c "import os, sys; os.environ['PROBE_DELAY_S'] = '{{ rt_probe_delay_s }}'; {{ ("sys.path.insert(0, '" ~ _rt_sdk_dir ~ "'); ") if rt_sdk_source == 'tree' else '' }}exec(compile(sys.stdin.read(), 'sync_predict_probe.py', 'exec'))" \
+      < {{ (role_path ~ '/files/sync_predict_probe.py') | quote }} > "$d/probe.json" 2> "$d/probe-stderr.txt" || true
+    python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$d/probe.json" 2>/dev/null \
+      || echo '{"setup_error": "the probe printed no JSON (see probe-stderr.txt)"}' > "$d/probe.json"
+    cat "$d/probe.json"
+  args:
+    executable: /bin/bash
+  register: _rt_probe
+  changed_when: false
+  timeout: "{{ rt_exec_timeout | int }}"
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | read the probe"
+  when: _rt_py.stdout_lines[-1] != 'none'
+  ansible.builtin.set_fact:
+    _rt_out: "{{ _rt_probe.stdout | from_json }}"
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | probe could not run"
+  when: _rt_py.stdout_lines[-1] != 'none' and (_rt_out.setup_error is defined or _rt_out.import_error is defined)
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': _rt_id ~ ': probe runs in kserve-container', 'result': 'FAIL',
+           'detail': _rt_out.setup_error if _rt_out.setup_error is defined
+                     else ('cannot import kserve from ' ~ ('the SDK under test' if rt_sdk_source == 'tree' else 'the runtime image')
+                           ~ ' with ' ~ rt_target.image ~ ': ' ~ _rt_out.import_error),
+           'evidence': _rt_id ~ '/probe-stderr.txt' if _rt_out.setup_error is defined else _rt_id ~ '/probe.json'
+         }] }}
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | write one file per scenario"
+  when: _rt_py.stdout_lines[-1] != 'none' and _rt_out.scenarios is defined
+  ansible.builtin.copy:
+    dest: "{{ _rt_dir }}/{{ item.id }}.txt"
+    mode: "0644"
+    content: |
+      {{ item.title }}
+      Expected: {{ item.expect }}
+      Result:   {{ item.result }}
+      Detail:   {{ item.detail }}
+      SDK:      {{ _rt_out.sdk | default('') }} (Python {{ _rt_out.python | default('') }}, in {{ rt_target.pod }})
+      Warnings captured from the kserve logger for this scenario:
+      {% for w in item.warnings %}
+        {{ w }}
+      {% else %}
+        none
+      {% endfor %}
+  loop: "{{ _rt_out.scenarios }}"
+  loop_control:
+    label: "{{ item.id }}"
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | record results"
+  when: _rt_py.stdout_lines[-1] != 'none' and _rt_out.scenarios is defined
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': _rt_id ~ ': ' ~ item.title,
+           'result': 'PASS' if item.result == 'PASS' else 'FAIL',
+           'detail': item.detail,
+           'evidence': _rt_id ~ '/' ~ (item.blocked_by | default(item.id)) ~ '.txt'
+         }] }}
+  loop: "{{ _rt_out.scenarios }}"
+  loop_control:
+    label: "{{ item.id }}"
+
+- name: "Slow sync predict warning [{{ rt_target.isvc }}] | list the scenarios for the report"
+  when: _rt_py.stdout_lines[-1] != 'none' and _rt_out.scenarios is defined
+  ansible.builtin.set_fact:
+    _rt_scenarios: "{{ _rt_scenarios + [{'isvc': _rt_id, 'image': rt_target.image, 'ids': _rt_out.scenarios | map(attribute='id') | list}] }}"
