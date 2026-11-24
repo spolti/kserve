@@ -1,0 +1,47 @@
+{# CloudEvent sink for the logger checks: prints every event it receives as
+   one JSON line {"path", "headers", "body"} on stdout. lg_sink_name names
+   the Deployment and the Service. #}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ lg_sink_name }}
+  namespace: {{ test_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+    kserve-pr-tester/pr: "{{ pr_number }}"
+    kserve-pr-tester/check: logger
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: {{ lg_sink_name }}}
+  template:
+    metadata:
+      labels: {app: {{ lg_sink_name }}}
+    spec:
+      containers:
+        - name: sink
+          image: {{ cp_image }}
+          command: ["python3", "-u", "-c"]
+          args:
+            - |
+              {{ lg_sink_script | indent(14) | trim }}
+          ports: [{containerPort: 8080, protocol: TCP}]
+          readinessProbe:
+            tcpSocket: {port: 8080}
+            periodSeconds: 2
+          resources:
+            {{ cp_container_resources | to_nice_yaml(indent=2) | indent(12) | trim }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ lg_sink_name }}
+  namespace: {{ test_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+spec:
+  selector: {app: {{ lg_sink_name }}}
+  ports:
+    - port: 80
+      targetPort: 8080
+      protocol: TCP

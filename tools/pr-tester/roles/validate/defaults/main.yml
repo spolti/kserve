@@ -60,12 +60,222 @@ ssrf_test_agent: true
 ssrf_mms_model_key: sklearn-mms
 ssrf_mms_isvc_name: "{{ _model_definitions[ssrf_mms_model_key].name }}"
 
-# ---------------------------------------------------------------------------
-# LocalModelNode GC on node deletion (localmodel_node_gc.yml). Opt-in only:
-# -e run_localmodel_node_gc_tests=true (pr-test.sh --localmodel-node-gc-tests).
-# ---------------------------------------------------------------------------
-run_localmodel_node_gc_tests: false
+# ===========================================================================
+# Check suites (tasks/run_suite.yml). One flag runs every enabled check of a
+# suite; checks found in PR reviews are added to the suite's registry below.
+#
+# Registry entry:
+#   id             directory name under <evidence_base_dir>/<suite>/
+#   title          human title
+#   tasks          task file, relative to roles/validate/tasks/
+#   raw_only       SKIP unless deployment_mode=raw (optional)
+#   needs_install  kserve_install_types the check needs; SKIP otherwise (optional)
+#   enabled        false to skip it
+#
+# -e <suite>_checks_only=id1,id2 runs a subset of a suite.
+# ===========================================================================
 
+# Every suite writes its evidence and summary.md under here.
+evidence_base_dir: "{{ sandbox_dir }}/evidence"
+
+# Shared evidence kit (tasks/evidence/): what counts as a panic line in a
+# controller log, and how many seconds to start each log window early
+# (clock skew between this host and the node).
+evidence_panic_regex: "[Pp]anic|nil pointer dereference"
+evidence_clock_skew: 10
+
+# ---------------------------------------------------------------------------
+# Predictor suite: -e run_predictor_tests=true (pr-test.sh --predictor-tests).
+# The old run_custom_predictor_tests / --custom-predictor-tests still work.
+# ---------------------------------------------------------------------------
+run_predictor_tests: "{{ run_custom_predictor_tests | default(false) }}"
+predictor_checks_only: ""
+predictor_checks:
+  - id: missing-kserve-container
+    title: CustomPredictor without kserve-container is handled without a crash
+    tasks: predictor/missing_kserve_container.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+  - id: unnamed-first-predictor
+    title: Multi-container CustomPredictor without kserve-container keeps every container
+    tasks: predictor/unnamed_first_predictor.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+  - id: sidecar-before-kserve-container
+    title: Sidecar before kserve-container is kept and the Service targets kserve-container
+    tasks: predictor/sidecar_before_kserve_container.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+  - id: trainedmodel-without-kserve-container
+    title: TrainedModel on an InferenceService without kserve-container does not crash the controller
+    tasks: predictor/trainedmodel_without_kserve_container.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+  - id: defaulter-no-duplicate-names
+    title: Defaulter never names two containers kserve-container
+    tasks: predictor/defaulter_no_duplicate_names.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+  - id: transformer-storage-uri-rejected
+    title: STORAGE_URI on a leading transformer-container is rejected
+    tasks: predictor/transformer_storage_uri_rejected.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+  - id: collocated-transformer
+    title: Collocated transformer (kserve-container, transformer-container) keeps working
+    tasks: predictor/collocated_transformer.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+
+# --- predictor checks: shared tunables ---
+# Seconds to wait for a Deployment, readiness or a TrainedModel condition.
+cp_timeout: 180
+
+# Delete the InferenceServices and TrainedModel created by the checks.
+cp_cleanup: true
+
+# One image for every container: serves HTTP on 8080 or just sleeps.
+cp_image: "registry.access.redhat.com/ubi9/python-312:latest"
+cp_http_command: ["python3", "-m", "http.server", "8080"]
+cp_sleep_command: ["sleep", "infinity"]
+cp_container_resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {cpu: 500m, memory: 256Mi}
+
+# Never downloaded: the TrainedModel's parent is not a multi-model predictor.
+cp_tm_storage_uri: "gs://kfserving-examples/models/sklearn/1.0/model"
+
+# ---------------------------------------------------------------------------
+# Logger suite: -e run_logger_tests=true (pr-test.sh --logger-tests).
+# Inference logger behavior, observed through an event sink that records
+# every CloudEvent the logger sidecar sends. Uses the predictor frame and the
+# cp_* tunables (cp_timeout, cp_cleanup, cp_image, cp_container_resources).
+# ---------------------------------------------------------------------------
+run_logger_tests: false
+logger_checks_only: ""
+logger_checks:
+  - id: logger-default-responses
+    title: Logger without logAllResponses logs 200 responses only, without a statuscode
+    tasks: logger/default_responses.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+  - id: logger-log-all-responses
+    title: Logger with logAllResponses logs every response with its status code
+    tasks: logger/log_all_responses.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
+
+# Seconds to wait for the request event of a request, then for its response
+# event (a missing response event is a result, so this bounds the wait).
+lg_event_timeout: 60
+lg_response_wait: 20
+
+# ---------------------------------------------------------------------------
+# Agent suite: -e run_agent_tests=true (pr-test.sh --agent-tests).
+# Agent sidecar behavior; serverless mode (queue-proxy).
+# ---------------------------------------------------------------------------
+run_agent_tests: false
+agent_checks_only: ""
+agent_checks:
+  - id: queue-proxy-readiness-targets-agent
+    title: queue-proxy's readiness probe targets the agent port when the agent is injected
+    tasks: agent/queue_proxy_readiness.yml
+    serverless_only: true
+    needs_install: [kserve]
+    enabled: true
+
+# --- queue-proxy-readiness-targets-agent ---
+# Never reached: no request is sent; the logger only makes the agent get injected.
+aq_logger_url: "http://localhost:9/events"
+# Also judge pods already in the cluster that have agent and queue-proxy.
+aq_scan_existing: true
+
+# ---------------------------------------------------------------------------
+# Runtime suite: -e run_runtime_tests=true (pr-test.sh --runtime-tests).
+# KServe Python SDK behavior inside already deployed predictors, any Python
+# runtime; nothing is created in the cluster.
+# ---------------------------------------------------------------------------
+run_runtime_tests: false
+runtime_checks_only: ""
+runtime_checks:
+  - id: sync-predict-slow-warning
+    title: Slow synchronous predict warning
+    tasks: runtime/sync_predict_slow_warning.yml
+    needs_install: [kserve]
+    enabled: true
+rt_isvcs: []            # InferenceService names to consider; empty = all Ready ones in test_namespace
+rt_max_isvcs: 3         # distinct runtime images to probe
+rt_sdk_source: tree     # tree: copy python/kserve/kserve from the tree under test; image: SDK in the runtime image
+rt_probe_delay_s: 0.15  # duration of the probe's slow predict (default threshold is 100 ms)
+rt_exec_timeout: 120
+
+# --- logger checks, continued ---
+# Body of the predictor's 422; the response event must carry it.
+lg_reject_message: rejected by the test predictor
+
+# Test predictor: POST /ok answers 200, POST /reject answers 422, echoing
+# the request body; GET answers 200.
+lg_predictor_script: |
+  import http.server, json
+  class H(http.server.BaseHTTPRequestHandler):
+      def _send(self, code, doc):
+          out = json.dumps(doc).encode()
+          self.send_response(code)
+          self.send_header("Content-Type", "application/json")
+          self.send_header("Content-Length", str(len(out)))
+          self.end_headers()
+          self.wfile.write(out)
+      def do_GET(self):
+          self._send(200, {"status": "ok"})
+      def do_POST(self):
+          body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode(errors="replace")
+          if self.path.startswith("/reject"):
+              self._send(422, {"error": "{{ lg_reject_message }}", "echo": body})
+          elif self.path.startswith("/ok"):
+              self._send(200, {"result": "ok", "echo": body})
+          else:
+              self._send(404, {"error": "unknown path", "echo": body})
+  http.server.ThreadingHTTPServer(("", 8080), H).serve_forever()
+
+# Event sink: prints every received request as one JSON line.
+lg_sink_script: |
+  import http.server, json
+  class H(http.server.BaseHTTPRequestHandler):
+      def do_POST(self):
+          body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode(errors="replace")
+          print(json.dumps({"path": self.path,
+                            "headers": {k.lower(): v for k, v in self.headers.items()},
+                            "body": body}), flush=True)
+          self.send_response(200)
+          self.send_header("Content-Length", "0")
+          self.end_headers()
+      def log_message(self, *args):
+          pass
+  http.server.ThreadingHTTPServer(("", 8080), H).serve_forever()
+
+# ---------------------------------------------------------------------------
+# Model cache suite: -e run_model_cache_tests=true (pr-test.sh --model-cache-tests).
+# The old run_localmodel_node_gc_tests / --localmodel-node-gc-tests still work.
+# ---------------------------------------------------------------------------
+run_model_cache_tests: "{{ run_localmodel_node_gc_tests | default(false) }}"
+model_cache_checks_only: ""
+model_cache_checks:
+  - id: localmodel-node-gc
+    title: LocalModelNode GC on node deletion
+    tasks: model_cache/localmodel_node_gc.yml
+    needs_install: [localmodel]
+    enabled: true
+
+# --- localmodel-node-gc ---
 # Seconds to wait for LocalModelNodes to appear and to be garbage-collected.
 lmn_gc_timeout: 120
 

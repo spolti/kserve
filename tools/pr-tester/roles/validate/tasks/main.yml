@@ -104,11 +104,52 @@
     - run_ssrf_tests | bool
     - "'kserve' in kserve_install_types"
 
-- name: Run LocalModelNode GC checks
-  ansible.builtin.include_tasks: localmodel_node_gc.yml
-  when:
-    - run_localmodel_node_gc_tests | bool
-    - "'localmodel' in kserve_install_types"
+# Check suites: one flag runs every check of a suite (see run_suite.yml and
+# the registries in defaults/main.yml). Checks that cannot run here are SKIP.
+- name: Run predictor checks
+  ansible.builtin.include_tasks: run_suite.yml
+  vars:
+    suite_name: predictor
+    suite_title: Predictor checks
+    suite_checks: "{{ predictor_checks }}"
+  when: run_predictor_tests | bool
+
+- name: Run model cache checks
+  ansible.builtin.include_tasks: run_suite.yml
+  vars:
+    suite_name: model_cache
+    suite_title: Model cache checks
+    suite_checks: "{{ model_cache_checks }}"
+  when: run_model_cache_tests | bool
+
+- name: Run logger checks
+  ansible.builtin.include_tasks: run_suite.yml
+  vars:
+    suite_name: logger
+    suite_title: Logger checks
+    suite_checks: "{{ logger_checks }}"
+  when: run_logger_tests | bool
+
+- name: Run agent checks
+  ansible.builtin.include_tasks: run_suite.yml
+  vars:
+    suite_name: agent
+    suite_title: Agent checks
+    suite_checks: "{{ agent_checks }}"
+  when: run_agent_tests | bool
+
+- name: Run runtime checks
+  ansible.builtin.include_tasks: run_suite.yml
+  vars:
+    suite_name: runtime
+    suite_title: Runtime checks
+    suite_checks: "{{ runtime_checks }}"
+  when: run_runtime_tests | bool
+
+- name: Fail if a check suite failed
+  ansible.builtin.fail:
+    msg: "Failed check suites: {{ _suites_failed | join('; ') }}"
+  when: _suites_failed | default([]) | length > 0
 
 - name: Get cluster resource summary
   ansible.builtin.command: kubectl get all -n {{ test_namespace }}

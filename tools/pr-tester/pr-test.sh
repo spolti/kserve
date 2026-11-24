@@ -85,9 +85,17 @@ Deploy options:
   --ssrf-tests        Run the HTTP(S) storageUri SSRF admission and storage-initializer checks
   --no-live           Do not stream builds, installs, rollouts and pod logs live
                       (output is still shown when a step fails)
-  --localmodel-node-gc-tests
-                      Run the LocalModelNode garbage-collection-on-node-deletion checks
-                      (needs the localmodel install, which LocalModel PRs get automatically)
+  --predictor-tests   Run every predictor check (alias: --custom-predictor-tests);
+                      evidence and summary.md under <sandbox>/evidence/predictor
+  --model-cache-tests Run every model cache (LocalModel) check (alias: --localmodel-node-gc-tests);
+                      needs the localmodel install, which LocalModel PRs get automatically;
+                      evidence and summary.md under <sandbox>/evidence/model_cache
+  --logger-tests      Run every inference logger check;
+                      evidence and summary.md under <sandbox>/evidence/logger
+  --agent-tests       Run every agent sidecar check (needs --mode serverless);
+                      evidence and summary.md under <sandbox>/evidence/agent
+  --runtime-tests     Run every Python SDK check inside already deployed InferenceServices
+                      (any Python runtime); evidence under <sandbox>/evidence/runtime
   --models LIST       Comma-separated models: sklearn-iris,xgboost-iris,lightgbm-iris,sklearn-canary,sklearn-mms,llmisvc-opt-125m
                       (sklearn-mms: multi-model ISVC whose TrainedModels load through the agent puller;
                        override them with -e '{"mms_trained_models": [...]}' when calling ansible-playbook)
@@ -155,8 +163,16 @@ cmd_deploy() {
                 extra_args+=(-e "deploy_canary_model=true"); shift ;;
             --ssrf-tests)
                 extra_args+=(-e "run_ssrf_tests=true"); shift ;;
-            --localmodel-node-gc-tests)
-                extra_args+=(-e "run_localmodel_node_gc_tests=true"); shift ;;
+            --predictor-tests|--custom-predictor-tests)
+                extra_args+=(-e "run_predictor_tests=true"); shift ;;
+            --model-cache-tests|--localmodel-node-gc-tests)
+                extra_args+=(-e "run_model_cache_tests=true"); shift ;;
+            --logger-tests)
+                extra_args+=(-e "run_logger_tests=true"); shift ;;
+            --agent-tests)
+                extra_args+=(-e "run_agent_tests=true"); shift ;;
+            --runtime-tests)
+                extra_args+=(-e "run_runtime_tests=true"); shift ;;
             --no-live)
                 extra_args+=(-e "live_output=false"); shift ;;
             --models)

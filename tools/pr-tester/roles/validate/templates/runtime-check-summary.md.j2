@@ -1,0 +1,52 @@
+{# Report of one runtime suite check. Facts set by the check:
+   _chk_title, _chk_intro, _chk_dir, _chk_results,
+   _rt_scenarios ([{isvc, image, ids}]): one scenario file per id in <isvc>/. #}
+# {{ _chk_title }}: {{ 'MR !' if pr_source | default('github') == 'gitlab' else 'PR #' }}{{ pr_number }}
+
+- Source: {{ pr_url | default('(unknown)') }}
+- Cluster: {{ cluster_type }}, test namespace `{{ test_namespace }}`
+- Written at: {{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}
+
+**{% for r in ['PASS', 'FAIL', 'SKIP'] %}{{ _chk_results | selectattr('result', 'equalto', r) | list | length }} {{ r | lower }}{{ ', ' if not loop.last }}{% endfor %}**
+
+{{ _chk_intro }}
+
+## Results
+
+| Result | Check | Detail | Evidence |
+|--------|-------|--------|----------|
+{% for r in _chk_results %}
+| {{ r.result }} | {{ r.check }} | {{ r.detail | string | regex_replace('\s+', ' ') | replace('|', '\|') }} | [{{ r.evidence }}]({{ r.evidence }}) |
+{% endfor %}
+
+## What happened
+
+{% for f in ['sdk-under-test.txt', 'targets.txt'] %}
+{% set content = lookup('file', _chk_dir ~ '/' ~ f, errors='ignore') | default('', true) %}
+{% if content | trim | length > 0 %}
+`{{ f }}`
+```
+{{ content }}
+```
+
+{% endif %}
+{% endfor %}
+{% for t in _rt_scenarios %}
+### {{ t.isvc }} (`{{ t.image }}`)
+
+{% for id in t.ids %}
+`{{ t.isvc }}/{{ id }}.txt`
+```
+{{ lookup('file', _chk_dir ~ '/' ~ t.isvc ~ '/' ~ id ~ '.txt', errors='ignore') | default('(missing)', true) }}
+```
+
+{% endfor %}
+{% endfor %}
+## Files
+
+`sdk-under-test.txt` names the SDK under test, `targets.txt` which
+InferenceServices were probed and why the others were not. Each probed
+InferenceService directory holds `target.txt`, the InferenceService YAML,
+`python.txt` (interpreter and installed kserve), `sdk-copy.txt`, the raw
+`probe.json` and `probe-stderr.txt`, and one `<scenario>.txt` per scenario
+with the expectation, the result and the warnings captured.

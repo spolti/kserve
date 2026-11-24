@@ -1,0 +1,64 @@
+---
+# Closes a predictor check opened by frame_begin.yml: run-wide controller
+# results, cleanup, summary.md, and the hand-off of the results to the suite.
+#
+# Expects:
+#   chk_objects    objects the check created, as "kind/name" in the test
+#                  namespace; panics naming them are judged by the scenarios,
+#                  and they are deleted unless cp_cleanup is false
+#   chk_intro      one paragraph describing the behavior under test
+#   chk_scenarios  [{id, title, shape, expect, files}] for "What happened"
+
+- name: "{{ _chk_label }} | end run window"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/run_end.yml"
+  vars:
+    ev_label: "{{ _chk_label }}"
+    ev_run_dir: "{{ _chk_dir }}"
+    ev_run_match: "{{ chk_objects | map('regex_replace', '^[^/]*/', '') | list }}"
+
+- name: "{{ _chk_label }} | record run-wide results"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': "run: no controller panic outside the check's own objects",
+            'result': 'PASS' if _ev_run.unattributed | length == 0 else 'FAIL',
+            'detail': 'none' if _ev_run.unattributed | length == 0
+                      else (_ev_run.unattributed | length | string) ~ ' distinct; first: ' ~ _ev_run.unattributed[0],
+            'evidence': 'controller-panics-unattributed-summary.txt'},
+           {'check': 'run: controller pod did not restart during the check',
+            'result': 'PASS' if _ev_run.restarts == 'same' else 'FAIL',
+            'detail': _ev_run.restarts,
+            'evidence': 'controller-restarts-end.txt'}
+         ] }}
+
+# TrainedModels first: they reference the InferenceServices.
+- name: "{{ _chk_label }} | clean up"
+  ansible.builtin.shell: |
+    {% for obj in chk_objects | select('match', '^trainedmodel/') %}
+    kubectl delete {{ obj | quote }} -n {{ test_namespace }} --ignore-not-found --timeout=60s
+    {% endfor %}
+    {% for obj in chk_objects | reject('match', '^trainedmodel/') %}
+    kubectl delete {{ obj | quote }} -n {{ test_namespace }} --ignore-not-found --timeout=120s
+    {% endfor %}
+  changed_when: true
+  failed_when: false
+  when: cp_cleanup | bool
+
+- name: "{{ _chk_label }} | write summary.md"
+  vars:
+    _chk_title: "{{ suite_check.title }}"
+    _chk_intro: "{{ chk_intro }}"
+    _chk_scenarios: "{{ chk_scenarios }}"
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'check-summary.md.j2') }}"
+    dest: "{{ _chk_dir }}/summary.md"
+    mode: "0644"
+
+- name: "{{ _chk_label }} | hand results to the suite"
+  ansible.builtin.set_fact:
+    _suite_results: >-
+      {{ _suite_results + [item | combine({'group': suite_check.id,
+                                           'evidence': suite_check.id ~ '/' ~ item.evidence})] }}
+  loop: "{{ _chk_results }}"
+  loop_control:
+    label: "{{ item.check }}"

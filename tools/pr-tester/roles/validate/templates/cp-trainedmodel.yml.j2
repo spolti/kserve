@@ -1,0 +1,18 @@
+{# TrainedModel whose parent InferenceService has no kserve-container, so the
+   TrainedModel controller reaches IsMemoryResourceAvailable with a nil
+   predictor container. Nothing is downloaded: the parent is not multi-model. #}
+apiVersion: serving.kserve.io/v1alpha1
+kind: TrainedModel
+metadata:
+  name: {{ cp_tm.name }}
+  namespace: {{ test_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+    kserve-pr-tester/pr: "{{ pr_number }}"
+    kserve-pr-tester/check: custom-predictor
+spec:
+  inferenceService: {{ cp_tm.isvc }}
+  model:
+    framework: sklearn
+    storageUri: "{{ cp_tm_storage_uri }}"
+    memory: 256Mi

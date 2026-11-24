@@ -1,0 +1,48 @@
+---
+# Behavior: in a collocated predictor, STORAGE_URI belongs to the predictor
+# container; the validating webhook must reject it on a leading
+# transformer-container.
+
+- name: Transformer STORAGE_URI | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Transformer STORAGE_URI
+
+- name: Transformer STORAGE_URI | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: transformer-with-storage-uri
+      isvc: cp-transformer-uri
+      containers: >-
+        {{ [_cp_http | combine({'name': 'transformer-container', 'env': [{'name': 'STORAGE_URI', 'value': cp_tm_storage_uri}]}),
+            _cp_sleep | combine({'name': 'my-predictor'})] }}
+
+- name: Transformer STORAGE_URI | record results
+  vars:
+    _msg: storage uri should not be specified in transformer container
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'STORAGE_URI on a leading transformer-container is rejected at admission',
+           'result': 'PASS' if (not _sc.admitted and _msg in _sc.admission) else 'FAIL',
+           'detail': ('rejected at admission: ' ~ _sc.admission) if not _sc.admitted
+                     else ('admitted (' ~ _sc.outcome ~ ')' ~ (': ' ~ _sc.reason if _sc.reason else '')),
+           'evidence': 'transformer-with-storage-uri/admission-stderr.txt' if not _sc.admitted
+                       else 'transformer-with-storage-uri/isvc-status.txt'
+         }] }}
+
+- name: Transformer STORAGE_URI | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/cp-transformer-uri]
+    chk_intro: >-
+      In a collocated predictor, STORAGE_URI belongs to the predictor
+      container. The validating webhook must reject it on a leading
+      transformer-container.
+    chk_scenarios:
+      - id: transformer-with-storage-uri
+        title: STORAGE_URI on a leading transformer-container
+        shape: "`[transformer-container (STORAGE_URI), my-predictor]`"
+        expect: "rejected at admission: storage uri should not be specified in transformer container"
+        files: [admission-stderr.txt]

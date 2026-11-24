@@ -1,0 +1,64 @@
+---
+# LocalModelNode garbage collection on node deletion (kserve/kserve#6159).
+#
+# When a Kubernetes node is deleted, the localmodel controller must delete the
+# node's LocalModelNode, and with it the download Jobs it owns, while leaving
+# other nodes' LocalModelNodes alone.
+#
+# The checks use fake Node objects (no kubelet), so they work on any cluster,
+# including single-node minikube and shared OpenShift, without removing real
+# nodes. What the controller reacts to is the Node object being deleted.
+#
+# On a build without the fix, every "removed" check fails (the orphan stays).
+#
+# Model cache suite check (run_suite.yml): evidence goes under suite_check_dir
+# (one scenario-<id>/ directory each, plus summary.md) and the results are
+# appended to _suite_results; the suite fails at the end if any failed.
+
+- name: LMN GC | point the evidence kit at the localmodel controller
+  ansible.builtin.set_fact:
+    ev_controller_ns: "{{ kserve_namespace }}"
+    ev_controller_selector: control-plane=kserve-localmodel-controller-manager
+    ev_controller_container: manager
+
+- name: LMN GC | initialize results
+  ansible.builtin.set_fact:
+    _lmn_results: []
+    _lmn_dir: "{{ suite_check_dir }}"
+
+- name: LMN GC | ensure test namespace exists
+  ansible.builtin.shell: |
+    kubectl create namespace {{ test_namespace }} --dry-run=client -o yaml | kubectl apply -f -
+  changed_when: false
+
+- name: LMN GC | read localmodel controller image in use
+  ansible.builtin.shell: |
+    kubectl get pods -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+      -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.containers[?(@.name=="manager")].image}{"\n"}{end}' 2>&1 \
+      | tee {{ (_lmn_dir ~ '/controller-image.txt') | quote }}
+  register: _lmn_ctrl_image
+  changed_when: false
+  failed_when: false
+
+- name: LMN GC | run scenarios
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/localmodel_node_gc_scenario.yml"
+  # Set enabled: false on a scenario to skip it.
+  loop: "{{ lmn_gc_scenarios | selectattr('enabled') | list }}"
+  loop_control:
+    loop_var: lmn_case
+    label: "{{ lmn_case.id }}"
+
+- name: LMN GC | write summary.md
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'lmn-gc-summary.md.j2') }}"
+    dest: "{{ _lmn_dir }}/summary.md"
+    mode: "0644"
+
+- name: LMN GC | hand results to the suite
+  ansible.builtin.set_fact:
+    _suite_results: >-
+      {{ _suite_results + [item | combine({'group': suite_check.id,
+                                           'evidence': suite_check.id ~ '/' ~ item.evidence})] }}
+  loop: "{{ _lmn_results }}"
+  loop_control:
+    label: "{{ item.check }}"

@@ -1,0 +1,52 @@
+---
+# Behavior: a CustomPredictor with several containers, none named
+# kserve-container and the first not a transformer, must not crash the
+# controller and must get a Deployment that keeps every container. Whether
+# the first container is renamed to kserve-container is up to the defaulter;
+# both outcomes pass.
+
+- name: Unnamed first predictor | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Unnamed first predictor
+
+- name: Unnamed first predictor | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: predictor-and-sidecar
+      isvc: cp-unnamed-first
+      containers: "{{ [_cp_http | combine({'name': 'my-predictor'}), _cp_sleep | combine({'name': 'sidecar'})] }}"
+
+- name: Unnamed first predictor | record results
+  vars:
+    _names: "{{ _sc.containers.split() }}"
+    _ok: "{{ _sc.outcome == 'created' and _names | length == 2 and _names[1] == 'sidecar' and _names[0] in ['my-predictor', 'kserve-container'] }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the InferenceService',
+            'result': 'PASS' if _sc.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _sc.panics | length == 0 else _sc.panics[0],
+            'evidence': 'predictor-and-sidecar/controller-panics-this-scenario-summary.txt'},
+           {'check': 'Deployment created with the predictor first and the sidecar kept',
+            'result': 'PASS' if _ok | bool else 'FAIL',
+            'detail': ('Deployment containers: ' ~ _sc.containers) if _sc.outcome == 'created' else ('blocked: no Deployment, the controller panicked (see ' ~ _sc.reason_evidence ~ ')') if _sc.outcome == 'panic' else ('no Deployment: ' ~ _sc.reason),
+            'evidence': 'predictor-and-sidecar/deployment-containers.txt' if _sc.outcome == 'created' else _sc.reason_evidence}
+         ] }}
+
+- name: Unnamed first predictor | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/cp-unnamed-first]
+    chk_intro: >-
+      A CustomPredictor with several containers, none named kserve-container,
+      must not crash the controller and must get a Deployment that keeps every
+      container. The first container may keep its name or be renamed to
+      kserve-container by the defaulter.
+    chk_scenarios:
+      - id: predictor-and-sidecar
+        title: Predictor first, sidecar second, no kserve-container
+        shape: "`[my-predictor, sidecar]`"
+        expect: "no panic; Deployment containers `my-predictor sidecar` or `kserve-container sidecar`"
+        files: [isvc-status.txt, deployment-containers.txt, controller-panics-this-scenario-summary.txt]

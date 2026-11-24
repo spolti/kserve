@@ -1,0 +1,30 @@
+---
+# Shared evidence kit, part 1: starts one scenario of a suite check.
+# Creates the scenario's evidence directory, marks the start of the controller
+# log window and records the controller restart counts.
+#
+# Expects:
+#   ev_label   short label for task names
+#   ev_dir     evidence directory of the scenario
+# and these facts, set once by the check:
+#   ev_controller_ns, ev_controller_selector
+#
+# Sets: _ev_dir, _ev_since, _check_setup_failed (false)
+
+- name: "{{ ev_label }} | start scenario"
+  ansible.builtin.set_fact:
+    _check_setup_failed: false
+    _ev_dir: "{{ ev_dir }}"
+    # A few seconds early, to tolerate clock skew between this host and the node.
+    _ev_since: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime((now().timestamp() - evidence_clock_skew | int) | int, utc=true) }}"
+
+- name: "{{ ev_label }} | record log window and controller restarts"
+  ansible.builtin.shell: |
+    d={{ _ev_dir | quote }}
+    mkdir -p "$d"
+    : > "$d/controller-previous.log"
+    echo {{ _ev_since | quote }} > "$d/log-window-start.txt"
+    kubectl get pods -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+      -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[*].restartCount}{"\n"}{end}' \
+      > "$d/controller-restarts-before.txt" 2>&1
+  changed_when: false

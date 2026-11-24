@@ -1,0 +1,36 @@
+# LocalModelNode GC on node deletion: {{ 'MR !' if pr_source | default('github') == 'gitlab' else 'PR #' }}{{ pr_number }}
+
+- Source: {{ pr_url | default('(unknown)') }}
+- Reference: [kserve#6159](https://github.com/kserve/kserve/issues/6159)
+- localmodel controller: `{{ _lmn_ctrl_image.stdout | default('') | trim | replace('\n', '; ') }}`
+- Cluster: {{ cluster_type }}, test namespace `{{ test_namespace }}`
+- Written at: {{ now(utc=true).strftime('%Y-%m-%dT%H:%M:%SZ') }}
+
+**{{ _lmn_results | selectattr('result', 'equalto', 'PASS') | list | length }} passed, {{ _lmn_results | selectattr('result', 'equalto', 'FAIL') | list | length }} failed**
+
+| Result | Check | Detail | Evidence |
+|--------|-------|--------|----------|
+{% for r in _lmn_results %}
+| {{ r.result }} | {{ r.check }} | {{ r.detail | string | regex_replace('\s+', ' ') | replace('|', '\|') | truncate(400) }} | [{{ r.evidence }}]({{ r.evidence }}) |
+{% endfor %}
+
+## Scenarios
+
+Each scenario uses two fake Node objects (no kubelet): `gone`, which is
+deleted, and `keep`, the negative control. A Job controller-owned by the
+`gone` node's LocalModelNode stands in for a download Job.
+
+| Dir | Setup |
+|-----|-------|
+{% for s in lmn_gc_scenarios %}
+| `scenario-{{ s.id }}` | {{ s.title }}{% if not s.enabled %} (disabled){% endif %} |
+{% endfor %}
+
+## Files in each scenario directory
+
+- `input-node-*.yaml`, `input-nodegroup-*.yaml`, `input-cache.yaml`, `input-job.yaml`: the manifests applied
+- `before-nodes.txt`, `before-localmodelnodes.yaml`, `before-job.yaml`, `before-job-pod.txt`: state right before the node was deleted
+- `node-deleted-at.txt`, `after-taken-at.txt`: timestamps (UTC)
+- `after-nodes.txt`, `after-localmodelnode-gone.txt` (expect `NotFound`), `after-localmodelnode-keep.yaml` (expect the object), `after-job.txt` (expect `NotFound`), `after-job-pod.txt`
+- the cache and node group YAML, `events.txt`
+- localmodel controller: `log-window-start.txt`, `controller.log`, `controller-restarts-{before,after}.txt`, `controller-panics.txt`, `controller-panics-this-scenario.txt` (empty means no panic)

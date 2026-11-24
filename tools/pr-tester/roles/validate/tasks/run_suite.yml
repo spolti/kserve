@@ -1,0 +1,84 @@
+---
+# Runs one suite of checks (predictor, model_cache, ...) with a single flag.
+#
+# Every enabled check in the suite runs, even after another one failed. A check
+# that cannot run here (disabled, not selected, wrong deployment mode, missing
+# install) is recorded as SKIP with the reason. The suite writes an index,
+# <evidence_base_dir>/<suite>/summary.md, prints every result and, when a
+# check failed, adds the suite to _suites_failed; main.yml fails after all
+# suites ran.
+#
+# Expects:
+#   suite_name    registry name; the checks come from <suite_name>_checks and
+#                 -e <suite_name>_checks_only=id1,id2 selects a subset
+#   suite_title   human title
+#   suite_checks  the registry list (see roles/validate/defaults/main.yml)
+#
+# A check is a task file that:
+#   - receives suite_check (its registry entry) and suite_check_dir (its own
+#     evidence directory, already created);
+#   - appends {group, check, result: PASS|FAIL, detail, evidence} entries to
+#     _suite_results, with evidence relative to the suite directory;
+#   - never calls fail itself.
+# tasks/evidence/{begin,collect}.yml provide the controller log, panic and
+# object dumps for a scenario.
+
+- name: "{{ suite_title }} | initialize"
+  ansible.builtin.set_fact:
+    _suite_results: []
+    _suite_dir: "{{ evidence_base_dir }}/{{ suite_name }}"
+    _suite_only: >-
+      {{ (lookup('vars', suite_name ~ '_checks_only', default='') | string).split(',')
+         | map('trim') | select | list }}
+
+- name: "{{ suite_title }} | create evidence directory"
+  ansible.builtin.file:
+    path: "{{ _suite_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: "{{ suite_title }} | run checks"
+  ansible.builtin.include_tasks: run_suite_check.yml
+  loop: "{{ suite_checks }}"
+  loop_control:
+    loop_var: suite_check
+    label: "{{ suite_check.id }}"
+
+- name: "{{ suite_title }} | write summary.md"
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'suite-summary.md.j2') }}"
+    dest: "{{ _suite_dir }}/summary.md"
+    mode: "0644"
+
+- name: "{{ suite_title }} | summary"
+  ansible.builtin.debug:
+    msg: |
+      ========================================
+        {{ suite_title | upper }} ({{ pr_source | default('github') }} #{{ pr_number }})
+      ========================================
+      {% for c in suite_checks %}
+      --- {{ c.id }}: {{ c.title }}{% if c.ref is defined %} ({{ c.ref }}){% endif %}
+
+      {% for r in _suite_results | selectattr('group', 'equalto', c.id) %}
+      [{{ r.result }}] {{ r.check }}
+             {{ r.detail | string | regex_replace('\s+', ' ') }}
+      {% if r.result != 'SKIP' %}
+             evidence: {{ _suite_dir }}/{{ r.evidence }}
+      {% endif %}
+      {% endfor %}
+      {% endfor %}
+      ----------------------------------------
+      {{ _suite_results | selectattr('result', 'equalto', 'PASS') | list | length }} passed,
+      {{ _suite_results | selectattr('result', 'equalto', 'FAIL') | list | length }} failed,
+      {{ _suite_results | selectattr('result', 'equalto', 'SKIP') | list | length }} skipped
+      Report: {{ _suite_dir }}/summary.md
+      ========================================
+
+# Failing here would stop the next suite; main.yml fails once all suites ran.
+- name: "{{ suite_title }} | record failure"
+  ansible.builtin.set_fact:
+    _suites_failed: >-
+      {{ _suites_failed | default([]) + [suite_title ~ ': '
+         ~ (_suite_results | selectattr('result', 'equalto', 'FAIL') | list | length)
+         ~ ' failed, see ' ~ _suite_dir ~ '/summary.md'] }}
+  when: _suite_results | selectattr('result', 'equalto', 'FAIL') | list | length > 0

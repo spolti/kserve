@@ -1,0 +1,140 @@
+---
+# Behavior: a TrainedModel whose parent InferenceService has no container
+# named kserve-container must not crash the controller; the memory check has
+# no predictor limit to compare against, so MemoryResourceAvailable is False.
+# Nothing is downloaded: the parent is not a multi-model predictor.
+
+- name: TrainedModel without kserve-container | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: TrainedModel without kserve-container
+
+- name: TrainedModel without kserve-container | create the parent InferenceService
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: parent-isvc
+      isvc: cp-tm-parent
+      containers: "{{ [_cp_http | combine({'name': 'transformer-container'}), _cp_sleep | combine({'name': 'my-predictor'})] }}"
+
+- name: TrainedModel without kserve-container | keep parent outcome
+  ansible.builtin.set_fact:
+    _tm_parent: "{{ _sc }}"
+
+- name: TrainedModel without kserve-container | start evidence
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: TrainedModel without kserve-container [trainedmodel]
+    ev_dir: "{{ _chk_dir }}/trainedmodel"
+
+- name: TrainedModel without kserve-container | run scenario
+  vars:
+    cp_tm: {name: cp-tm-memory, isvc: cp-tm-parent}
+  block:
+    - name: TrainedModel without kserve-container | write input manifest
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'cp-trainedmodel.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-trainedmodel.yaml"
+        mode: "0644"
+
+    - name: TrainedModel without kserve-container | create the TrainedModel
+      ansible.builtin.command: kubectl apply -f {{ _ev_dir }}/input-trainedmodel.yaml
+      changed_when: true
+
+    - name: TrainedModel without kserve-container | wait for MemoryResourceAvailable (or a controller panic)
+      ansible.builtin.shell: |
+        s=$(kubectl get trainedmodel {{ cp_tm.name }} -n {{ test_namespace }} \
+              -o jsonpath='{.status.conditions[?(@.type=="MemoryResourceAvailable")].status}' 2>/dev/null)
+        if [ -n "$s" ]; then
+          echo "$s"
+        elif kubectl logs -n {{ ev_controller_ns }} -l {{ ev_controller_selector | quote }} -c {{ ev_controller_container }} --tail=-1 \
+               --since-time={{ _ev_since | quote }} 2>/dev/null \
+             | grep -E {{ evidence_panic_regex | quote }} | grep -q {{ cp_tm.name | quote }}; then
+          echo panic
+        else
+          echo waiting
+        fi
+      register: _tm_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (cp_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: _tm_wait.stdout != 'waiting'
+      # Running out of retries marks the task failed; a timeout is a result.
+      ignore_errors: true
+
+  rescue:
+    - name: TrainedModel without kserve-container | record setup failure
+      ansible.builtin.set_fact:
+        _check_setup_failed: true
+        _chk_results: >-
+          {{ _chk_results + [{
+               'check': 'setup', 'result': 'FAIL', 'evidence': 'trainedmodel/',
+               'detail': ((ansible_failed_result.msg | default('')) ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim
+             }] }}
+
+  always:
+    - name: TrainedModel without kserve-container | write TrainedModel status
+      ansible.builtin.shell: |
+        f={{ (_ev_dir ~ '/trainedmodel-status.txt') | quote }}
+        kubectl get trainedmodel cp-tm-memory -n {{ test_namespace }} \
+          -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' > "$f" 2>&1
+        [ -s "$f" ] || echo "no conditions" > "$f"
+        grep '^MemoryResourceAvailable=' "$f" || true
+      register: _tm_status
+      changed_when: false
+      failed_when: false
+
+    - name: TrainedModel without kserve-container | collect evidence
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: TrainedModel without kserve-container [trainedmodel]
+        ev_objects: [trainedmodel/cp-tm-memory, inferenceservice/cp-tm-parent]
+        ev_match: [cp-tm-memory]
+
+- name: TrainedModel without kserve-container | record results
+  when: not _check_setup_failed
+  vars:
+    _state: "{{ _tm_wait.stdout | default('') | trim }}"
+    _cond: "{{ _tm_status.stdout | default('') | trim }}"
+    _panics: "{{ _ev.stdout_lines | default([]) }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the parent InferenceService',
+            'result': 'PASS' if _tm_parent.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _tm_parent.panics | length == 0 else _tm_parent.panics[0],
+            'evidence': 'parent-isvc/controller-panics-this-scenario-summary.txt'},
+           {'check': 'no controller panic for the TrainedModel',
+            'result': 'PASS' if _panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _panics | length == 0 else _panics[0],
+            'evidence': 'trainedmodel/controller-panics-this-scenario-summary.txt'},
+           {'check': 'TrainedModel reports MemoryResourceAvailable=False',
+            'result': 'PASS' if _state == 'False' else 'FAIL',
+            'detail': _cond if _cond
+                      else ('blocked: no condition, the controller panicked on the TrainedModel (see trainedmodel/controller-panics-this-scenario-summary.txt)') if _state == 'panic'
+                      else ('no condition within ' ~ cp_timeout ~ 's'),
+            'evidence': 'trainedmodel/trainedmodel-status.txt' if _cond or _state != 'panic'
+                        else 'trainedmodel/controller-panics-this-scenario-summary.txt'}
+         ] }}
+
+- name: TrainedModel without kserve-container | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [trainedmodel/cp-tm-memory, inferenceservice/cp-tm-parent]
+    chk_intro: >-
+      A TrainedModel whose parent InferenceService has no container named
+      kserve-container must not crash the controller. With no predictor memory
+      limit to compare against, the TrainedModel reports
+      MemoryResourceAvailable=False.
+    chk_scenarios:
+      - id: parent-isvc
+        title: Parent InferenceService without kserve-container
+        shape: "`[transformer-container, my-predictor]`"
+        expect: "no panic (its own handling is judged by the missing-kserve-container check)"
+        files: [isvc-status.txt, controller-panics-this-scenario-summary.txt]
+      - id: trainedmodel
+        title: TrainedModel on that InferenceService
+        shape: "TrainedModel `cp-tm-memory` → `cp-tm-parent`"
+        expect: "no panic; MemoryResourceAvailable=False"
+        files: [trainedmodel-status.txt, controller-panics-this-scenario-summary.txt]

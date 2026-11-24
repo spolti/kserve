@@ -1,0 +1,49 @@
+---
+# Behavior: the defaulter must never produce two containers named
+# kserve-container (an invalid PodSpec). Sent as a server-side dry-run, so the
+# webhooks run and nothing is stored. A rejection at admission passes.
+
+- name: Defaulter duplicate names | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Defaulter duplicate names
+
+- name: Defaulter duplicate names | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: unnamed-then-kserve-container
+      isvc: cp-defaulter
+      containers: "{{ [_cp_sleep, _cp_http | combine({'name': 'kserve-container'})] }}"
+      dry_run: true
+
+- name: Defaulter duplicate names | record results
+  vars:
+    _dup: "{{ _sc.names | select('equalto', 'kserve-container') | list | length > 1 }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'never stored with two containers named kserve-container',
+           'result': 'FAIL' if (_sc.outcome == 'setup-error' or (_sc.admitted and _dup | bool)) else 'PASS',
+           'detail': (('setup error: ' ~ _sc.error) if _sc.outcome == 'setup-error'
+                      else ('rejected at admission: ' ~ _sc.admission) if not _sc.admitted
+                      else ('admitted with two containers named kserve-container: ' ~ (_sc.names | join(', '))) if _dup | bool
+                      else ('admitted; containers after defaulting: ' ~ (_sc.names | join(', ')))),
+           'evidence': 'unnamed-then-kserve-container/containers-after-defaulting.txt'
+         }] }}
+
+- name: Defaulter duplicate names | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/cp-defaulter]
+    chk_intro: >-
+      The defaulter must never give two containers the name kserve-container.
+      The InferenceService is sent as a server-side dry-run: the defaulting and
+      validating webhooks run, nothing is stored. A rejection at admission
+      passes; the message is recorded.
+    chk_scenarios:
+      - id: unnamed-then-kserve-container
+        title: Unnamed first container, kserve-container second
+        shape: "`[<unnamed>, kserve-container]`"
+        expect: "rejected at admission, or admitted with at most one kserve-container"
+        files: [containers-after-defaulting.txt]

@@ -1,0 +1,24 @@
+{# Knative InferenceService with the agent sidecar (injected for the logger),
+   for agent/queue_proxy_readiness.yml. The logger URL is never reached: no
+   request is sent, so only the injected pod spec and readiness matter.
+   aq_isvc: {name, container}. #}
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: {{ aq_isvc.name }}
+  namespace: {{ test_namespace }}
+  annotations:
+    # Legacy value, accepted before and after the rename to Knative.
+    serving.kserve.io/deploymentMode: Serverless
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+    kserve-pr-tester/pr: "{{ pr_number }}"
+    kserve-pr-tester/check: agent
+spec:
+  predictor:
+    minReplicas: 1
+    logger:
+      mode: all
+      url: {{ aq_logger_url }}
+    containers:
+      {{ [aq_isvc.container] | to_nice_yaml(indent=2) | indent(6) | trim }}

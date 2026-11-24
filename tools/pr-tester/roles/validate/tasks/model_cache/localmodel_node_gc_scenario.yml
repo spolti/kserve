@@ -1,11 +1,14 @@
 ---
 # One isolated LocalModelNode garbage-collection scenario.
-# Expects: lmn_case (id, cache_kind, multi_group, title)
+# Expects: lmn_case (id, cache_kind, multi_group, title), _lmn_dir
 #
 # Two fake nodes: "gone" is deleted, "keep" survives as the negative control.
 # Single group: one node group selects both nodes.
 # Multi group:  the first group selects "keep", the second selects "gone",
 #               so only a non-first group matches the deleted node.
+#
+# Evidence goes to <check dir>/scenario-<id>/: the manifests applied, the
+# objects before and after the node deletion, and the localmodel controller log.
 
 - name: "LMN GC [{{ lmn_case.id }}] | set names"
   ansible.builtin.set_fact:
@@ -21,16 +24,28 @@
                 'hosts': ['lmn-gc-' ~ lmn_case.id ~ '-gone', 'lmn-gc-' ~ lmn_case.id ~ '-keep']}] }}
     _lmn_cache_ns_flag: "{{ '-n ' ~ test_namespace if lmn_case.cache_kind == 'LocalModelNamespaceCache' else '' }}"
     _lmn_retries: "{{ (lmn_gc_timeout | int / 5) | round(0, 'ceil') | int }}"
+    _lmn_case_rel: "scenario-{{ lmn_case.id }}"
+
+- name: "LMN GC [{{ lmn_case.id }}] | start evidence"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: "LMN GC [{{ lmn_case.id }}]"
+    ev_dir: "{{ _lmn_dir }}/{{ _lmn_case_rel }}"
 
 - name: "LMN GC [{{ lmn_case.id }}] | run scenario"
   block:
     # --- fake nodes, Ready ---
-    - name: "LMN GC [{{ lmn_case.id }}] | create fake nodes"
-      ansible.builtin.command:
-        cmd: kubectl apply -f -
-        stdin: "{{ lookup('template', 'lmn-gc-fake-node.yml.j2') }}"
+    - name: "LMN GC [{{ lmn_case.id }}] | write fake node manifests"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'lmn-gc-fake-node.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-node-{{ item }}.yaml"
+        mode: "0644"
       vars:
         lmn_node: "{{ item }}"
+      loop: ["{{ lmn_gone }}", "{{ lmn_keep }}"]
+
+    - name: "LMN GC [{{ lmn_case.id }}] | create fake nodes"
+      ansible.builtin.command: kubectl apply -f {{ _ev_dir }}/input-node-{{ item }}.yaml
       loop: ["{{ lmn_gone }}", "{{ lmn_keep }}"]
       changed_when: true
 
@@ -57,21 +72,32 @@
       changed_when: true
 
     # --- node groups and cache ---
-    - name: "LMN GC [{{ lmn_case.id }}] | create node groups"
-      ansible.builtin.command:
-        cmd: kubectl apply -f -
-        stdin: "{{ lookup('template', 'lmn-gc-nodegroup.yml.j2') }}"
+    - name: "LMN GC [{{ lmn_case.id }}] | write node group manifests"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'lmn-gc-nodegroup.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-nodegroup-{{ item.name }}.yaml"
+        mode: "0644"
       vars:
         lmn_group: "{{ item }}"
       loop: "{{ lmn_groups }}"
       loop_control:
         label: "{{ item.name }}"
+
+    - name: "LMN GC [{{ lmn_case.id }}] | create node groups"
+      ansible.builtin.command: kubectl apply -f {{ _ev_dir }}/input-nodegroup-{{ item.name }}.yaml
+      loop: "{{ lmn_groups }}"
+      loop_control:
+        label: "{{ item.name }}"
       changed_when: true
 
+    - name: "LMN GC [{{ lmn_case.id }}] | write {{ lmn_case.cache_kind }} manifest"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'lmn-gc-cache.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-cache.yaml"
+        mode: "0644"
+
     - name: "LMN GC [{{ lmn_case.id }}] | create {{ lmn_case.cache_kind }}"
-      ansible.builtin.command:
-        cmd: kubectl apply -f -
-        stdin: "{{ lookup('template', 'lmn-gc-cache.yml.j2') }}"
+      ansible.builtin.command: kubectl apply -f {{ _ev_dir }}/input-cache.yaml
       changed_when: true
 
     - name: "LMN GC [{{ lmn_case.id }}] | wait for both LocalModelNodes"
@@ -82,6 +108,8 @@
       retries: "{{ _lmn_retries }}"
       delay: 5
       until: _lmn_both.rc == 0
+      # Running out of retries marks the task failed; the next task reports it.
+      ignore_errors: true
 
     - name: "LMN GC [{{ lmn_case.id }}] | fail setup when LocalModelNodes never appeared"
       ansible.builtin.fail:
@@ -96,12 +124,16 @@
       register: _lmn_uid
       changed_when: false
 
-    - name: "LMN GC [{{ lmn_case.id }}] | create owned download Job"
-      ansible.builtin.command:
-        cmd: kubectl apply -f -
-        stdin: "{{ lookup('template', 'lmn-gc-job.yml.j2') }}"
+    - name: "LMN GC [{{ lmn_case.id }}] | write owned download Job manifest"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'lmn-gc-job.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-job.yaml"
+        mode: "0644"
       vars:
         lmn_gone_uid: "{{ _lmn_uid.stdout | trim }}"
+
+    - name: "LMN GC [{{ lmn_case.id }}] | create owned download Job"
+      ansible.builtin.command: kubectl apply -f {{ _ev_dir }}/input-job.yaml
       changed_when: true
 
     - name: "LMN GC [{{ lmn_case.id }}] | wait for the Job pod bound to the node"
@@ -114,10 +146,24 @@
       retries: "{{ _lmn_retries }}"
       delay: 5
       until: lmn_gone in _lmn_job_pod.stdout
+      ignore_errors: true
+
+    - name: "LMN GC [{{ lmn_case.id }}] | snapshot before the node deletion"
+      ansible.builtin.shell: |
+        d={{ _ev_dir | quote }}
+        ns={{ test_namespace | quote }}
+        kubectl get node {{ lmn_gone }} {{ lmn_keep }} -o wide > "$d/before-nodes.txt" 2>&1
+        kubectl get localmodelnode {{ lmn_gone }} {{ lmn_keep }} -o yaml > "$d/before-localmodelnodes.yaml" 2>&1
+        kubectl get job {{ lmn_job }} -n "$ns" -o yaml > "$d/before-job.yaml" 2>&1
+        kubectl get pod -n "$ns" -l job-name={{ lmn_job }} -o wide > "$d/before-job-pod.txt" 2>&1
+      changed_when: false
+      failed_when: false
 
     # --- the event under test ---
     - name: "LMN GC [{{ lmn_case.id }}] | delete node {{ lmn_gone }}"
-      ansible.builtin.command: kubectl delete node {{ lmn_gone }} --wait=true
+      ansible.builtin.shell: |
+        date -u +%Y-%m-%dT%H:%M:%SZ > {{ (_ev_dir ~ '/node-deleted-at.txt') | quote }}
+        kubectl delete node {{ lmn_gone }} --wait=true
       changed_when: true
 
     - name: "LMN GC [{{ lmn_case.id }}] | wait for its LocalModelNode to be deleted"
@@ -128,6 +174,7 @@
       retries: "{{ _lmn_retries }}"
       delay: 5
       until: _lmn_gone_check.rc != 0 and 'NotFound' in _lmn_gone_check.stderr
+      ignore_errors: true
 
     - name: "LMN GC [{{ lmn_case.id }}] | wait for its download Job to be deleted"
       ansible.builtin.command: kubectl get job {{ lmn_job }} -n {{ test_namespace }} -o name
@@ -137,10 +184,24 @@
       retries: "{{ _lmn_retries }}"
       delay: 5
       until: _lmn_job_check.rc != 0 and 'NotFound' in _lmn_job_check.stderr
+      ignore_errors: true
 
     - name: "LMN GC [{{ lmn_case.id }}] | check the surviving node's LocalModelNode"
       ansible.builtin.command: kubectl get localmodelnode {{ lmn_keep }} -o name
       register: _lmn_keep_check
+      changed_when: false
+      failed_when: false
+
+    - name: "LMN GC [{{ lmn_case.id }}] | snapshot after the node deletion"
+      ansible.builtin.shell: |
+        d={{ _ev_dir | quote }}
+        ns={{ test_namespace | quote }}
+        date -u +%Y-%m-%dT%H:%M:%SZ > "$d/after-taken-at.txt"
+        kubectl get node {{ lmn_gone }} {{ lmn_keep }} -o wide > "$d/after-nodes.txt" 2>&1
+        kubectl get localmodelnode {{ lmn_gone }} -o yaml > "$d/after-localmodelnode-gone.txt" 2>&1
+        kubectl get localmodelnode {{ lmn_keep }} -o yaml > "$d/after-localmodelnode-keep.yaml" 2>&1
+        kubectl get job {{ lmn_job }} -n "$ns" -o yaml > "$d/after-job.txt" 2>&1
+        kubectl get pod -n "$ns" -l job-name={{ lmn_job }} -o wide > "$d/after-job-pod.txt" 2>&1
       changed_when: false
       failed_when: false
 
@@ -155,29 +216,41 @@
                {'check': lmn_case.title ~ ": deleted node's LocalModelNode is removed",
                 'result': 'PASS' if _gone_ok | bool else 'FAIL',
                 'detail': 'removed' if _gone_ok | bool
-                          else 'still present ' ~ lmn_gc_timeout ~ 's after the node was deleted (orphan)'},
+                          else 'still present ' ~ lmn_gc_timeout ~ 's after the node was deleted (orphan)',
+                'evidence': _lmn_case_rel ~ '/after-localmodelnode-gone.txt'},
                {'check': lmn_case.title ~ ': its download Job is removed',
                 'result': 'PASS' if _job_ok | bool else 'FAIL',
                 'detail': 'removed with its LocalModelNode' if _job_ok | bool
-                          else 'still present; pod: ' ~ (_lmn_job_pod.stdout | default('') | trim)},
+                          else 'still present; pod: ' ~ (_lmn_job_pod.stdout | default('') | trim),
+                'evidence': _lmn_case_rel ~ '/after-job.txt'},
                {'check': lmn_case.title ~ ": surviving node's LocalModelNode is kept",
                 'result': 'PASS' if _keep_ok | bool else 'FAIL',
                 'detail': 'kept' if _keep_ok | bool
-                          else 'unexpectedly removed: ' ~ (_lmn_keep_check.stderr | trim)}
+                          else 'unexpectedly removed: ' ~ (_lmn_keep_check.stderr | trim),
+                'evidence': _lmn_case_rel ~ '/after-localmodelnode-keep.yaml'}
              ] }}
 
   rescue:
     - name: "LMN GC [{{ lmn_case.id }}] | record setup failure"
       ansible.builtin.set_fact:
+        _check_setup_failed: true
         _lmn_results: >-
           {{ _lmn_results + [{
                'check': lmn_case.title ~ ': setup',
                'result': 'FAIL',
                'detail': ((ansible_failed_result.msg | default(''))
-                          ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim | regex_replace('\\s+', ' ') | truncate(300)
+                          ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim | regex_replace('\s+', ' ') | truncate(300),
+               'evidence': _lmn_case_rel ~ '/'
              }] }}
 
   always:
+    - name: "LMN GC [{{ lmn_case.id }}] | collect evidence"
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: "LMN GC [{{ lmn_case.id }}]"
+        ev_objects: "{{ [lmn_case.cache_kind | lower ~ '/' ~ lmn_cache] + (lmn_groups | map(attribute='name') | map('regex_replace', '^', 'localmodelnodegroup/') | list) }}"
+        ev_match: ["{{ lmn_cache }}"]
+
     - name: "LMN GC [{{ lmn_case.id }}] | clean up scenario"
       ansible.builtin.shell: |
         kubectl delete job {{ lmn_job }} -n {{ test_namespace }} --ignore-not-found --wait=false
@@ -190,3 +263,15 @@
       changed_when: true
       failed_when: false
       when: lmn_gc_cleanup | bool
+
+- name: "LMN GC [{{ lmn_case.id }}] | record panic result"
+  vars:
+    _panics: "{{ _ev.stdout | default('') | trim }}"
+  ansible.builtin.set_fact:
+    _lmn_results: >-
+      {{ _lmn_results + [{
+           'check': lmn_case.title ~ ': no localmodel controller panic for the scenario objects',
+           'result': 'PASS' if _panics | length == 0 else 'FAIL',
+           'detail': 'none in the controller log' if _panics | length == 0 else _panics.splitlines()[0],
+           'evidence': _lmn_case_rel ~ '/controller-panics-this-scenario.txt'
+         }] }}

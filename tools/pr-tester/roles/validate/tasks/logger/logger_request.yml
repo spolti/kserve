@@ -1,0 +1,134 @@
+---
+# One request of a logger scenario (logger_scenario.yml): POST a body that
+# carries a unique marker to the predictor Service, from the sink pod, then
+# read the events carrying that marker from the sink log.
+#
+# Expects lgr {id, path}, lgs, _lg_dir, _lg_root, _lg_obs.
+# Adds _lg_obs[lgr.id].
+
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | reset"
+  ansible.builtin.set_fact:
+    _lgr_marker: "{{ lgs.id }}-{{ lgr.id }}-{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_lowercase', 'digits'], length=10) }}"
+    _lgr_client: {}
+    _lgr_seen: {}
+    _lgr_resp: {}
+
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | send the request through the predictor Service"
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - exec
+      - -n
+      - "{{ test_namespace }}"
+      - "deployment/{{ lgs.sink }}"
+      - -c
+      - sink
+      - --
+      - python3
+      - -c
+      - |
+        import sys, urllib.request as u, urllib.error as e
+        url, marker = sys.argv[1], sys.argv[2]
+        req = u.Request(url, data=('{"marker": "%s"}' % marker).encode(),
+                        headers={"Content-Type": "application/json"})
+        print("POST", url)
+        try:
+            r = u.urlopen(req, timeout=15)
+            print(r.status)
+            print(r.read(400).decode(errors="replace"))
+        except e.HTTPError as x:
+            print(x.code)
+            print(x.read(400).decode(errors="replace"))
+      - "http://{{ lgs.isvc }}-predictor.{{ test_namespace }}.svc.cluster.local{{ lgr.path }}"
+      - "{{ _lgr_marker }}"
+  register: _lgr_client
+  changed_when: false
+  failed_when: false
+  when: _lg_root | length == 0
+
+# The logger sends events asynchronously: wait for the request event, then
+# give the response event lg_response_wait seconds to arrive.
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | wait for the request event"
+  ansible.builtin.shell: |
+    kubectl logs deployment/{{ lgs.sink | quote }} -n {{ test_namespace | quote }} --tail=-1 2>/dev/null \
+      | python3 -I {{ (role_path ~ '/files/logger_events.py') | quote }} {{ _lgr_marker | quote }} | head -1
+  register: _lgr_seen
+  changed_when: false
+  failed_when: false
+  retries: "{{ (lg_event_timeout | int / 2) | round(0, 'ceil') | int }}"
+  delay: 2
+  until: "'\"request\": true' in _lgr_seen.stdout"
+  ignore_errors: true
+  when: (_lgr_client.rc | default(1)) == 0
+
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | wait for a response event"
+  ansible.builtin.shell: |
+    kubectl logs deployment/{{ lgs.sink | quote }} -n {{ test_namespace | quote }} --tail=-1 2>/dev/null \
+      | python3 -I {{ (role_path ~ '/files/logger_events.py') | quote }} {{ _lgr_marker | quote }} | head -1
+  register: _lgr_resp
+  changed_when: false
+  failed_when: false
+  retries: "{{ (lg_response_wait | int / 2) | round(0, 'ceil') | int }}"
+  delay: 2
+  until: "'\"response\": true' in _lgr_resp.stdout"
+  ignore_errors: true
+  when: "'\"request\": true' in (_lgr_seen.stdout | default(''))"
+
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | write the events carrying the marker"
+  ansible.builtin.shell: |
+    f={{ (_lg_dir ~ '/' ~ lgr.id ~ '-events.txt') | quote }}
+    out=$(kubectl logs deployment/{{ lgs.sink | quote }} -n {{ test_namespace | quote }} --tail=-1 2>/dev/null \
+      | python3 -I {{ (role_path ~ '/files/logger_events.py') | quote }} {{ _lgr_marker | quote }})
+    {
+      echo "Events received by the sink for the request marked {{ _lgr_marker }}"
+      echo "(waited up to {{ lg_event_timeout }}s for the request event, then {{ lg_response_wait }}s for a response event)"
+      echo
+      printf '%s\n' "$out" | tail -n +2
+      echo
+      printf 'summary: %s\n' "$(printf '%s\n' "$out" | head -1)"
+    } > "$f"
+    printf '%s\n' "$out" | head -1
+  register: _lgr_events
+  changed_when: false
+  failed_when: false
+  when: (_lgr_client.rc | default(1)) == 0
+
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | state why no request was sent"
+  ansible.builtin.copy:
+    content: |
+      Not sent: {{ _lg_root or ('kubectl exec failed: ' ~ (_lgr_client.stderr | default(''))) }}
+      {% if _lg_root %}See {{ _lg_root_evidence }}.{% endif %}
+    dest: "{{ _lg_dir }}/{{ item }}"
+    mode: "0644"
+  loop: ["{{ lgr.id }}-client.txt", "{{ lgr.id }}-events.txt"]
+  when: (_lgr_client.rc | default(1)) != 0
+
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | write the client response"
+  ansible.builtin.copy:
+    content: |
+      marker: {{ _lgr_marker }}
+      {{ _lgr_client.stdout }}
+    dest: "{{ _lg_dir }}/{{ lgr.id }}-client.txt"
+    mode: "0644"
+  when: (_lgr_client.rc | default(1)) == 0
+
+- name: "{{ _chk_label }} [{{ lgs.id }}/{{ lgr.id }}] | record"
+  vars:
+    _lines: "{{ (_lgr_client.stdout | default('')).splitlines() }}"
+    _lgr_ev: >-
+      {{ (_lgr_events.stdout | from_json)
+         if (_lgr_events.stdout | default('')).startswith('{')
+         else {'events': 0, 'request': false, 'response': false, 'statuscode': none, 'response_body': ''} }}
+  ansible.builtin.set_fact:
+    _lg_obs: >-
+      {{ _lg_obs | combine({lgr.id: {
+           'sent': (_lgr_client.rc | default(1)) == 0,
+           'status': (_lines[1] | default('') | trim),
+           'body': (_lines[2:] | join(' ') | trim),
+           'events': _lgr_ev.events,
+           'request': _lgr_ev.request,
+           'response': _lgr_ev.response,
+           'statuscode': (_lgr_ev.statuscode | string) if _lgr_ev.statuscode is not none else '',
+           'response_body': _lgr_ev.response_body,
+           'client_evidence': lgs.id ~ '/' ~ lgr.id ~ '-client.txt',
+           'events_evidence': lgs.id ~ '/' ~ lgr.id ~ '-events.txt'}}) }}
