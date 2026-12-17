@@ -1,0 +1,72 @@
+---
+# Behavior: without a local-model-cache-policy annotation (FallbackToSource,
+# the default), a shared-PVC cache that is not Ready never blocks serving:
+# the InferenceService is not bound to it and downloads the model from its
+# source. The cache is kept from becoming Ready by a claim smaller than
+# modelSize (InsufficientCapacity).
+
+- name: FallbackToSource default | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: FallbackToSource default
+
+- name: FallbackToSource default | create a cache that cannot become Ready
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_cache.yml"
+  vars:
+    spc: {id: cache, pvc: spvc-fb-pvc, cache: spvc-fb, pvc_size: 1Gi, model_size: 4Gi}
+
+- name: FallbackToSource default | create the InferenceService without a policy
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_isvc.yml"
+  vars:
+    si: {id: isvc, isvc: spvc-fb-isvc}
+  when: _spc.admitted | bool and not _spc.ready | bool
+
+- name: FallbackToSource default | record results
+  vars:
+    _go: "{{ _spc.admitted | bool and not _spc.ready | bool }}"
+    _st: "{{ _si.state if _go | bool else {} }}"
+    _src: "{{ _st.pods | default([]) | selectattr('init', 'contains', 'storage-initializer') | map(attribute='name') | list }}"
+    _blocked: "{{ 'blocked: the precondition (a cache that is not Ready) was not met (see ' ~ _spc.evidence ~ ')' }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'precondition: the cache exists and is not Ready (claim smaller than modelSize)',
+            'result': 'PASS' if _go | bool else 'FAIL',
+            'detail': ('rejected at admission: ' ~ _spc.admission) if not _spc.admitted | bool else _spc.status,
+            'evidence': _spc.evidence},
+           {'check': 'InferenceService is not bound to the not-Ready cache',
+            'result': 'PASS' if (_go | bool and not _st.cache) else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else 'not bound' if not _st.cache
+                      else ('bound to ' ~ _st.cache ~ ' (wait intent: ' ~ _st.wait_intent ~ ')'),
+            'evidence': _spc.evidence if not _go | bool else 'isvc/binding.txt'},
+           {'check': 'InferenceService is Ready, downloads from the source and predicts',
+            'result': 'PASS' if (_go | bool and _si.request_ok | bool and _src | length > 0) else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('not Ready within ' ~ spvc_isvc_timeout ~ 's (' ~ _si.outcome ~ '): ' ~ _st.status
+                            ~ ((' ; held: ' ~ _st.held[0]) if _st.held else '')) if _si.outcome != 'ready'
+                      else ('pods with a storage-initializer download: ' ~ (_src | join(' ') or 'none') ~ '; response: ' ~ _si.request),
+            'evidence': _spc.evidence if not _go | bool else ('isvc/request.txt' if _si.outcome == 'ready' else 'isvc/binding.txt')}
+         ] }}
+
+- name: FallbackToSource default | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/spvc-fb-isvc, localmodelnamespacecache/spvc-fb, pvc/spvc-fb-pvc]
+    chk_intro: >-
+      Without a local-model-cache-policy annotation (FallbackToSource, the
+      default), a shared-PVC cache that is not Ready never blocks serving:
+      the InferenceService is not bound to it and downloads the model from
+      its source. The cache is kept from becoming Ready by a claim smaller
+      than modelSize.
+    chk_scenarios:
+      - id: cache
+        title: Cache that cannot become Ready
+        shape: "PVC `spvc-fb-pvc` 1Gi + LocalModelNamespaceCache `spvc-fb` with modelSize 4Gi"
+        expect: "Ready=False InsufficientCapacity"
+        files: [cache-status.txt]
+      - id: isvc
+        title: InferenceService without a policy
+        shape: "sklearn `spvc-fb-isvc`, no annotation"
+        expect: "not bound; Ready with a storage-initializer download; predicts"
+        files: [binding.txt, request.txt]

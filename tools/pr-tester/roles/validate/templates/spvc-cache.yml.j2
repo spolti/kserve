@@ -1,0 +1,33 @@
+{# Shared-PVC model cache for the model cache checks (model_cache/spvc_cache.yml):
+   a ReadWriteMany PVC and a LocalModelNamespaceCache that imports onto it.
+   spc: {pvc, pvc_size, cache, model_size} #}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ spc.pvc }}
+  namespace: {{ test_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+    kserve-pr-tester/pr: "{{ pr_number }}"
+    kserve-pr-tester/check: model-cache
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Filesystem
+  storageClassName: {{ _rwx_storage_class }}
+  resources:
+    requests:
+      storage: {{ spc.pvc_size | default(spvc_pvc_size) }}
+---
+apiVersion: serving.kserve.io/v1alpha1
+kind: LocalModelNamespaceCache
+metadata:
+  name: {{ spc.cache }}
+  namespace: {{ test_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+    kserve-pr-tester/pr: "{{ pr_number }}"
+    kserve-pr-tester/check: model-cache
+spec:
+  sourceModelUri: {{ spvc_model_uri }}
+  modelSize: {{ spc.model_size | default(spvc_model_size) }}
+  pvcRef: {{ spc.pvc }}

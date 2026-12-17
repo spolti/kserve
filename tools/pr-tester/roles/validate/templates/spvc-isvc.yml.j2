@@ -1,0 +1,24 @@
+{# sklearn InferenceService whose storageUri is the shared-PVC cache's source
+   (model_cache/spvc_isvc.yml). si: {isvc, annotations (optional)} #}
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: {{ si.isvc }}
+  namespace: {{ test_namespace }}
+  annotations:
+    serving.kserve.io/deploymentMode: RawDeployment
+{% for k, v in (si.annotations | default({})).items() %}
+    {{ k }}: "{{ v }}"
+{% endfor %}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+    kserve-pr-tester/pr: "{{ pr_number }}"
+    kserve-pr-tester/check: model-cache
+spec:
+  predictor:
+    model:
+      modelFormat:
+        name: sklearn
+      storageUri: {{ spvc_model_uri }}
+      resources:
+        {{ spvc_isvc_resources | to_nice_yaml(indent=2) | indent(8) | trim }}

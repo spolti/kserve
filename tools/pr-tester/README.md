@@ -129,8 +129,9 @@ The GitLab path is read-only: it never comments on, approves or pushes to the MR
 | `--agent-tests` | `-e run_agent_tests=true` | `false` | Run every [agent check](#agent-checks) (serverless mode), with evidence |
 | `--runtime-tests` | `-e run_runtime_tests=true` | `false` | Run every [runtime check](#runtime-checks) inside the deployed InferenceServices, with evidence |
 | — | `-e <suite>_checks_only=id1,id2` (`predictor`, `model_cache`, `logger`, `agent`, `runtime`) | all | Run a subset of a [check suite](#check-suites) |
+| — | `-e mc_rwx_storage_class=NAME` | auto | StorageClass for the ReadWriteMany claims of the [shared-PVC cache checks](#shared-pvc-cache-checks). Auto-detection uses `nfs` when it exists (`./pr-test.sh setup-minikube --nfs` creates it), otherwise the minikube hostpath class. On other clusters, set it to an RWX-capable class (NFS, CephFS, ...), or those checks are reported as SKIP. |
 
-### Examples
+### Examplessecu
 
 ```bash
 # Deploy on minikube with podman
@@ -403,7 +404,7 @@ ansible-playbook deploy-pr.yml -e pr_url=... -e run_predictor_tests=true \
 How a suite runs (`roles/validate/tasks/run_suite.yml`):
 
 - Every enabled check runs, even after another one failed. When all suites are done, the play fails if any check failed.
-- A check that cannot run here is reported as **SKIP** with the reason: disabled, not selected by `<suite>_checks_only`, needs raw (or serverless) mode, or needs an install type this run does not have.
+- A check that cannot run here is reported as **SKIP** with the reason: disabled, not selected by `<suite>_checks_only`, needs raw (or serverless) mode, needs a ReadWriteMany storage class, or needs an install type this run does not have.
 - Each check writes its evidence to `<sandbox>/evidence/<suite>/<check-id>/` along with its own `summary.md`. That report has a results table and a **What happened** section that shows the key evidence of each scenario inline: admission message, InferenceService status, Deployment containers, controller panics. The suite's `summary.md` is the index: every result, grouped by check, linked to its evidence and to the check's report.
 - The console shows the same PASS / FAIL / SKIP list, with the evidence path for each result.
 - Evidence stays after cleanup.
@@ -416,7 +417,7 @@ The registries (`predictor_checks`, `model_cache_checks`, `logger_checks`, `agen
 2. Write the task file under `roles/validate/tasks/<suite>/`. It receives `suite_check` (its registry entry) and `suite_check_dir` (its evidence directory, already created). Predictor checks start with `predictor/frame_begin.yml` and end with `predictor/frame_end.yml`, which handle the precheck, the run-wide controller results, cleanup, `summary.md` and the hand-off. For each InferenceService they call `predictor/isvc_scenario.yml`, which sets `_sc` (outcome, containers, target port, readiness, InferenceService status, panics). See `missing_kserve_container.yml` for the smallest example.
 3. Results are `{check, result: PASS|FAIL, detail, evidence}` with `evidence` relative to the check directory. Put the observed fact in `detail` (the status message, the container list, the panic line), not the step the check was on. Never call `fail` from a check.
 4. Outside the predictor frame, use the evidence kit directly. Set the `ev_controller_ns`, `ev_controller_selector` and `ev_controller_container` facts, call `tasks/evidence/begin.yml` before each scenario and `tasks/evidence/collect.yml` in its `always:`. `collect.yml` saves the controller log since the scenario started, restart counts, panic lines with a readable summary (`files/panic_summary.py`, registered as `_ev.stdout`), `isvc-status.txt` (`files/isvc_status.py`), object YAML, pods and events.
-5. Add the entry to the suite registry: `id`, `title`, `tasks`, and optionally `raw_only`, `serverless_only`, `needs_install`, `enabled`.
+5. Add the entry to the suite registry: `id`, `title`, `tasks`, and optionally `raw_only`, `serverless_only`, `needs_rwx`, `needs_install`, `enabled`.
 
 ## Predictor checks
 
@@ -503,6 +504,28 @@ Evidence goes to `<sandbox>/evidence/model_cache/localmodel-node-gc/`: `controll
 
 Tunables: `lmn_gc_timeout`, `lmn_gc_cleanup`, `lmn_gc_storage_class`, `lmn_gc_scenarios` (set `enabled: false` on one to skip it). Creating Node objects needs cluster-admin.
 
+### Shared-PVC cache checks
+
+Behavior of a `LocalModelNamespaceCache` with `spec.pvcRef` (one import onto a ReadWriteMany claim that every replica mounts) and of the per-workload `serving.kserve.io/local-model-cache-policy` annotation. They use the sklearn iris model (`spvc_model_uri`) and the sklearn runtime, need the kserve and localmodel installs and raw mode, and the ones that create a claim need a storage class that accepts ReadWriteMany claims:
+
+- `-e mc_rwx_storage_class=<name>` when set;
+- otherwise `nfs` when it exists (`-e enable_nfs_provisioner=true` creates it on minikube);
+- otherwise, on minikube, the default hostpath class: it binds ReadWriteMany claims and, on one node, every pod sees the same directory.
+
+Without one, those checks are reported as SKIP with the reason.
+
+| Check id | Passes when |
+|----------|-------------|
+| `shared-pvc-import-and-serve` | the cache reaches `Ready` (`ImportSucceeded`) with an import record; an InferenceService created afterwards is bound to it (`internal.serving.kserve.io/localmodel`), its pod mounts the claim with no `storage-initializer`, and it predicts |
+| `shared-pvc-selection-oldest-wins` | with two Ready caches for one source on two claims, the InferenceService is bound to the oldest (`spvc-sel-zz-older`, which sorts last by name) and stays bound across `spvc_reselect_rounds` updates. Selection that follows list order can pass this by chance. |
+| `cache-required-waits-for-import` | a `CacheRequired` InferenceService created before any cache has its pods rejected by the pod webhook (`FailedCreate` events) and nothing downloads from the source; after a cache is created and imported, it is bound without an edit, mounts the claim with no `storage-initializer`, and predicts |
+| `fallback-to-source-default` | with no annotation, a cache that cannot become Ready (claim smaller than `modelSize`, `InsufficientCapacity`) is not bound, and the InferenceService downloads from the source and predicts |
+| `cache-policy-annotation-validated` | `local-model-cache-policy: Sometimes` is rejected at admission and `cacherequired` is admitted (server-side dry-run, no storage needed) |
+
+Each scenario directory holds the manifests applied, `admission-stderr.txt`, and either `cache-status.txt` (Ready condition and import record), `cache.yaml`, `pvc.yaml`, `import-job.txt` (Job, describe and import pod log) and `localmodel-controller.log`, or `binding.txt` (binding labels and annotations, pods with their init containers and mounted claims, and the pod creations the cache gate rejected), `request.txt` and the kserve controller evidence. The predictor frame adds the controller precheck and the run-wide controller results, and deletes the objects unless `-e cp_cleanup=false`.
+
+Tunables: `mc_rwx_storage_class`, `spvc_model_uri`, `spvc_model_size`, `spvc_pvc_size`, `spvc_import_timeout`, `spvc_isvc_timeout`, `spvc_hold_timeout`, `spvc_reselect_rounds`, `spvc_isvc_resources`.
+
 ## Available Images
 
 Build targets you can add to `images_to_build`:
@@ -536,8 +559,8 @@ The playbook always checks the [latest minikube release](https://github.com/kube
 # Basic setup: latest minikube + dashboard + registry
 ./pr-test.sh setup-minikube
 
-# Custom resources
-./pr-test.sh setup-minikube --cpus 6 --memory 16384
+# Custom resources (memory defaults to 80% of the host's memory)
+./pr-test.sh setup-minikube --cpus 6 --minikube-memory 16384
 
 # Force a specific driver
 ./pr-test.sh setup-minikube --driver podman
@@ -549,7 +572,7 @@ The playbook always checks the [latest minikube release](https://github.com/kube
 ./pr-test.sh setup-minikube --nfs
 
 # Combine options
-./pr-test.sh setup-minikube --cpus 8 --memory 32768 --driver podman --csi-hostpath --nfs
+./pr-test.sh setup-minikube --cpus 8 --minikube-memory 32768 --driver podman --csi-hostpath --nfs
 ```
 
 ### Using ansible-playbook directly
@@ -592,7 +615,8 @@ ansible-playbook setup-minikube.yml \
 | pr-test.sh flag | ansible-playbook flag | Default | Description |
 |-----------------|----------------------|---------|-------------|
 | `--cpus N` | `-e minikube_cpus=N` | `4` | Number of CPUs |
-| `--memory N` | `-e minikube_memory=N` | `8192` | Memory in MB |
+| `--minikube-memory N` | `-e minikube_memory=N` | `auto` | Memory in MB, or `auto`: 80% of the host's memory (with docker/podman, 80% of the engine's memory when that is smaller, e.g. the Docker Desktop VM). Applies when the cluster is created; an existing cluster keeps its size until `cleanup-minikube` |
+| — | `-e minikube_memory_auto_percent=N` | `80` | Percentage used by `auto` |
 | `--driver DRIVER` | `-e minikube_driver=DRIVER` | `auto` | Container driver: `docker`, `podman`, or `auto` |
 | `--csi-hostpath` | `-e enable_csi_hostpath=true` | `false` | Enable CSI hostpath driver (`csi-hostpath-sc` StorageClass, block volume mode) |
 | `--nfs` | `-e enable_nfs_provisioner=true` | `false` | Deploy NFS Provisioner Operator for RWX storage |

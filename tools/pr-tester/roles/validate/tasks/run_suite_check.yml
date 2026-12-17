@@ -10,6 +10,7 @@
       - "{{ 'needs deployment_mode=raw' if (suite_check.raw_only | default(false) | bool and deployment_mode | default('raw') != 'raw') else '' }}"
       - "{{ 'needs deployment_mode=serverless' if (suite_check.serverless_only | default(false) | bool and deployment_mode | default('raw') != 'serverless') else '' }}"
       - "{{ ('needs the ' ~ (_missing | join(', ')) ~ ' install') if _missing | length > 0 else '' }}"
+      - "{{ 'needs a ReadWriteMany storage class (-e mc_rwx_storage_class=<name>, or -e enable_nfs_provisioner=true on minikube)' if (suite_check.needs_rwx | default(false) | bool and (_rwx_storage_class | default('')) | length == 0) else '' }}"
   ansible.builtin.set_fact:
     _suite_check_dir: "{{ _suite_dir }}/{{ suite_check.id }}"
     _suite_skip: "{{ _reasons | select | first | default('') }}"

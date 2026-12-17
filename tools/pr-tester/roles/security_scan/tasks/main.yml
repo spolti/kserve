@@ -20,6 +20,9 @@
       ansible.builtin.command:
         # The API diff from pr_fetch when available (the clone has no history).
         cmd: "{{ _scan_script }} {{ source_dir }} {{ pr_diff_file | default('origin/' ~ pr_base_branch) }}"
+      # Findings link to the PR's Files tab (GitHub) next to <path>:<line>.
+      environment:
+        PR_URL: "{{ pr_url | default('') }}"
       register: _scan_result
       failed_when: false
       changed_when: false

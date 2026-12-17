@@ -12,7 +12,7 @@ _component_rules:
     component: llmisvc
 
   # LocalModel / ModelCache
-  - pattern: "(cmd/localmodel|cmd/localmodelnode|pkg/controller/v1alpha1/localmodel|pkg/controller/v1alpha1/localmodelnode|config/localmodel|config/components/localmodel|charts/kserve-localmodel)"
+  - pattern: "(cmd/localmodel|cmd/localmodelnode|pkg/controller/v1alpha1/localmodel|pkg/controller/v1alpha1/localmodelnode|pkg/localmodelcache|pkg/apis/serving/v1alpha1/local_model|config/localmodel|config/components/localmodel|charts/kserve-localmodel)"
     component: localmodel
 
   # Inference agent sidecar
@@ -46,7 +46,9 @@ _component_rules:
     component: python_sdk
 
   # Core KServe controller (InferenceService) — broad match, last
-  - pattern: "(cmd/manager|pkg/controller/v1beta1|pkg/apis/serving/v1beta1|config/default|config/manager|config/components/kserve|config/base|config/configmap|config/crd|config/rbac|config/webhook|config/certmanager|config/storagecontainers|Dockerfile$|Makefile)"
+  # pkg/webhook, pkg/validation, pkg/constants and the v1alpha1 API run in the
+  # kserve controller (its webhooks and defaulters).
+  - pattern: "(cmd/manager|pkg/controller/v1beta1|pkg/apis/serving/v1beta1|pkg/apis/serving/v1alpha1|pkg/webhook|pkg/validation|pkg/constants|config/default|config/manager|config/components/kserve|config/base|config/configmap|config/crd|config/rbac|config/webhook|config/certmanager|config/storagecontainers|Dockerfile$|Makefile)"
     component: kserve
 
 # What each detected component maps to

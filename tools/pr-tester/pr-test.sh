@@ -107,7 +107,7 @@ Cleanup options:
 
 Setup-minikube options:
   --cpus N            CPUs for minikube (default: 4)
-  --memory N          Memory in MB for minikube (default: 8192)
+  --minikube-memory N Memory in MB for minikube, or auto (default: auto = 80% of host memory)
   --driver DRIVER     Minikube driver: docker, podman, or auto (default: auto-detect)
   --csi-hostpath      Enable CSI hostpath driver for block device PVCs
   --nfs               Deploy NFS Provisioner Operator for RWX storage
@@ -129,7 +129,7 @@ Examples:
   $(basename "$0") cleanup 1234
   $(basename "$0") cleanup 1234 --keep-cluster
   $(basename "$0") setup-minikube
-  $(basename "$0") setup-minikube --cpus 6 --memory 16384 --nfs
+  $(basename "$0") setup-minikube --cpus 6 --minikube-memory 16384 --nfs
   $(basename "$0") cleanup-minikube
   $(basename "$0") deploy-transformer
   $(basename "$0") deploy-transformer --model-uri s3://my-bucket/sentiment-model/
@@ -219,7 +219,8 @@ cmd_setup_minikube() {
         case "$1" in
             --cpus)
                 extra_args+=(-e "minikube_cpus=$2"); shift 2 ;;
-            --memory)
+            --minikube-memory)
+                [[ "${2:-}" =~ ^([0-9]+|auto)$ ]] || { echo "--minikube-memory needs MB or auto, got: ${2:-}"; usage 1; }
                 extra_args+=(-e "minikube_memory=$2"); shift 2 ;;
             --driver)
                 extra_args+=(-e "minikube_driver=$2"); shift 2 ;;

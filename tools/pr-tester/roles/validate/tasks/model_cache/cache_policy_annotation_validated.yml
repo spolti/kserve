@@ -1,0 +1,100 @@
+---
+# Behavior: serving.kserve.io/local-model-cache-policy accepts only
+# FallbackToSource or CacheRequired (compared case-insensitively); any other
+# value is rejected at admission, so a typo fails the create instead of
+# silently changing how the workload is served. Server-side dry-run only:
+# nothing is created.
+
+- name: Cache policy annotation | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Cache policy annotation
+
+- name: Cache policy annotation | prepare
+  ansible.builtin.set_fact:
+    _pol_cases:
+      - {id: invalid-value, value: Sometimes}
+      - {id: lowercase-cacherequired, value: cacherequired}
+
+- name: Cache policy annotation | create scenario directories
+  ansible.builtin.file:
+    path: "{{ _chk_dir }}/{{ item.id }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ _pol_cases }}"
+  loop_control:
+    label: "{{ item.id }}"
+
+- name: Cache policy annotation | write one manifest per value
+  vars:
+    si:
+      isvc: spvc-policy-isvc
+      annotations: {serving.kserve.io/local-model-cache-policy: "{{ item.value }}"}
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'spvc-isvc.yml.j2') }}"
+    dest: "{{ _chk_dir }}/{{ item.id }}/input-isvc.yaml"
+    mode: "0644"
+  loop: "{{ _pol_cases }}"
+  loop_control:
+    label: "{{ item.value }}"
+
+- name: Cache policy annotation | send each manifest (server-side dry-run)
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ item.id) | quote }}
+    kubectl create --dry-run=server -f "$d/input-isvc.yaml" -o name > "$d/admitted.txt" 2> "$d/admission-stderr.txt"
+    rc=$?
+    {
+      echo "local-model-cache-policy: {{ item.value }}"
+      if [ $rc -eq 0 ]; then echo "admitted (server-side dry-run)"; else echo "rejected at admission:"; cat "$d/admission-stderr.txt"; fi
+    } > "$d/result.txt"
+    cat "$d/admission-stderr.txt" >&2
+    exit $rc
+  loop: "{{ _pol_cases }}"
+  loop_control:
+    label: "{{ item.value }}"
+  register: _pol
+  changed_when: false
+  failed_when: false
+
+- name: Cache policy annotation | record results
+  vars:
+    _bad: "{{ _pol.results[0] }}"
+    _low: "{{ _pol.results[1] }}"
+    _msg: >-
+      {{ _bad.stderr | default('') | trim
+         | regex_replace('^Error from server \([^)]*\): error when creating "[^"]*": ', '')
+         | regex_replace('admission webhook "[^"]*" denied the request: ', '') | regex_replace('\s+', ' ') }}
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'local-model-cache-policy: Sometimes is rejected at admission',
+            'result': 'PASS' if (_bad.rc != 0 and 'local-model-cache-policy' in _bad.stderr) else 'FAIL',
+            'detail': ('rejected: ' ~ _msg) if _bad.rc != 0 else 'admitted (the value is not validated)',
+            'evidence': 'invalid-value/result.txt'},
+           {'check': 'local-model-cache-policy: cacherequired (any letter case) is admitted',
+            'result': 'PASS' if _low.rc == 0 else 'FAIL',
+            'detail': 'admitted' if _low.rc == 0 else ('rejected: ' ~ (_low.stderr | trim | regex_replace('\s+', ' '))),
+            'evidence': 'lowercase-cacherequired/result.txt'}
+         ] }}
+
+- name: Cache policy annotation | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: []
+    chk_intro: >-
+      serving.kserve.io/local-model-cache-policy accepts only
+      FallbackToSource or CacheRequired, compared case-insensitively. Any
+      other value is rejected at admission, so a typo fails the create
+      instead of silently changing how the workload is served. Server-side
+      dry-run only: nothing is created.
+    chk_scenarios:
+      - id: invalid-value
+        title: Unknown value
+        shape: "`local-model-cache-policy: Sometimes`"
+        expect: "rejected at admission, naming the annotation"
+        files: [result.txt]
+      - id: lowercase-cacherequired
+        title: Valid value in another letter case
+        shape: "`local-model-cache-policy: cacherequired`"
+        expect: "admitted"
+        files: [result.txt]

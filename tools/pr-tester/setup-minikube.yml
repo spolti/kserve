@@ -13,6 +13,7 @@
 # Usage:
 #   ansible-playbook setup-minikube.yml
 #   ansible-playbook setup-minikube.yml -e minikube_cpus=6 -e minikube_memory=16384
+#   (minikube_memory defaults to auto: 80% of the host's memory)
 #   ansible-playbook setup-minikube.yml -e minikube_driver=podman
 #   ansible-playbook setup-minikube.yml -e enable_nfs_provisioner=false
 #
@@ -35,7 +36,7 @@
             Minikube Setup Configuration
           ========================================
           CPUs:            {{ minikube_cpus }}
-          Memory:          {{ minikube_memory }}MB
+          Memory:          {{ (minikube_memory ~ 'MB') if minikube_memory | string != 'auto' else ('auto (' ~ minikube_memory_auto_percent ~ '% of host memory)') }}
           Driver:          {{ minikube_driver }} {{ '(will auto-detect)' if minikube_driver == 'auto' else '' }}
           Addons:          {{ minikube_addons | join(', ') }}
           K8s version:     {{ minikube_kubernetes_version | default('latest', true) }}
@@ -60,6 +61,9 @@
     - name: Detect container driver
       ansible.builtin.include_tasks: roles/cluster_prepare/tasks/minikube_driver_detect.yml
 
+    - name: Resolve minikube memory
+      ansible.builtin.include_tasks: roles/cluster_prepare/tasks/minikube_memory.yml
+
     # -- Start cluster --
     - name: Check minikube status
       ansible.builtin.command: "{{ _minikube_cmd }} status --format=json"
@@ -81,7 +85,7 @@
         {{ playbook_dir }}/scripts/live-run.sh --label "Starting minikube" --
         {{ _minikube_cmd }} start
         --cpus={{ minikube_cpus }}
-        --memory={{ minikube_memory }}
+        --memory={{ _minikube_memory_mb }}
         --driver={{ _resolved_driver }}
         {{ _addons_flag }}
         {{ _k8s_version_flag }}

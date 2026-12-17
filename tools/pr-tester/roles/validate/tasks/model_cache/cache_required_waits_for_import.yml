@@ -1,0 +1,115 @@
+---
+# Behavior: an InferenceService annotated
+# serving.kserve.io/local-model-cache-policy: CacheRequired, created before
+# any cache for its source exists, does not download the model from the
+# source: the pod webhook rejects its pods. Once a shared-PVC cache for the
+# source is created and imported, the InferenceService is bound to it without
+# being edited, and its pod mounts the claim and serves.
+
+- name: CacheRequired waits for the import | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: CacheRequired waits for the import
+
+- name: CacheRequired waits for the import | create the InferenceService before any cache
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_isvc.yml"
+  vars:
+    si:
+      id: held
+      isvc: spvc-req-isvc
+      annotations: {serving.kserve.io/local-model-cache-policy: CacheRequired}
+      stop_when_held: true
+      timeout: "{{ spvc_hold_timeout }}"
+      request: false
+
+- name: CacheRequired waits for the import | keep the held phase
+  ansible.builtin.set_fact:
+    _si_held: "{{ _si }}"
+
+- name: CacheRequired waits for the import | create the cache
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_cache.yml"
+  vars:
+    spc: {id: cache, pvc: spvc-req-pvc, cache: spvc-req}
+  when: _si_held.admitted | bool
+
+- name: CacheRequired waits for the import | observe the InferenceService after the import
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_isvc.yml"
+  vars:
+    si: {id: served, isvc: spvc-req-isvc, create: false}
+  when: _si_held.admitted | bool and _spc.ready | bool
+
+- name: CacheRequired waits for the import | record results
+  vars:
+    _h: "{{ _si_held }}"
+    _hs: "{{ _h.state }}"
+    _src_pods: "{{ _hs.pods | selectattr('init', 'contains', 'storage-initializer') | map(attribute='name') | list }}"
+    _cache_ok: "{{ _h.admitted | bool and _spc.ready | bool }}"
+    _st: "{{ _si.state if _cache_ok | bool else {} }}"
+    _pod: "{{ (_st.pods | default([]) | selectattr('claims', 'contains', 'spvc-req-pvc') | list | first) | default({}) }}"
+    _not_admitted: "blocked: the CacheRequired InferenceService was rejected at admission (see the first result)"
+    _blocked: >-
+      {{ _not_admitted if not _h.admitted | bool
+         else 'blocked: the cache is not Ready (see ' ~ _spc.evidence ~ ')' }}
+    _blocked_ev: "{{ 'held/admission-stderr.txt' if not _h.admitted | bool else _spc.evidence | default('') }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'InferenceService with local-model-cache-policy: CacheRequired is admitted',
+            'result': 'PASS' if _h.admitted | bool else 'FAIL',
+            'detail': 'admitted' if _h.admitted | bool else ('rejected at admission: ' ~ _h.admission),
+            'evidence': _h.evidence},
+           {'check': 'without a cache, its pods are held by the pod webhook and nothing downloads from the source',
+            'result': 'PASS' if (_h.outcome == 'held' and _src_pods | length == 0) else 'FAIL',
+            'detail': _not_admitted if not _h.admitted | bool
+                      else ('held: ' ~ _hs.held[0]) if (_h.outcome == 'held' and _src_pods | length == 0)
+                      else ('not held: Ready without a cache; pods with a storage-initializer download: ' ~ (_src_pods | join(' ') or 'none')) if _h.outcome == 'ready'
+                      else ('held, but pods download from the source: ' ~ (_src_pods | join(' '))) if _h.outcome == 'held'
+                      else ('neither held nor Ready within ' ~ spvc_hold_timeout ~ 's: ' ~ _hs.status),
+            'evidence': _h.evidence},
+           {'check': 'the cache imports and becomes Ready',
+            'result': 'PASS' if _cache_ok | bool else 'FAIL',
+            'detail': _not_admitted if not _h.admitted | bool
+                      else (_spc.status if _spc.admitted | bool else 'rejected at admission: ' ~ _spc.admission),
+            'evidence': _blocked_ev if not _h.admitted | bool else _spc.evidence},
+           {'check': 'after the import, the InferenceService is bound to the cache without an edit',
+            'result': 'PASS' if (_cache_ok | bool and _st.cache == 'spvc-req') else 'FAIL',
+            'detail': _blocked if not _cache_ok | bool
+                      else ('bound to ' ~ _st.cache ~ ' (claim ' ~ (_st.pvc or '-') ~ ')') if _st.cache
+                      else ('not bound: ' ~ _st.status),
+            'evidence': _blocked_ev if not _cache_ok | bool else 'served/binding.txt'},
+           {'check': 'its pod mounts the claim, with no storage-initializer download, and predicts',
+            'result': 'PASS' if (_cache_ok | bool and _pod and 'storage-initializer' not in _pod.init and _si.request_ok | bool) else 'FAIL',
+            'detail': _blocked if not _cache_ok | bool
+                      else ('pod ' ~ _pod.name ~ ' mounts spvc-req-pvc; init containers: ' ~ (_pod.init | join(' ') or 'none')
+                            ~ '; response: ' ~ (_si.request | trim or 'none (' ~ _si.outcome ~ ')')) if _pod
+                      else ('no pod mounts spvc-req-pvc (' ~ _si.outcome ~ '): ' ~ _st.status),
+            'evidence': _blocked_ev if not _cache_ok | bool else ('served/request.txt' if _pod else 'served/binding.txt')}
+         ] }}
+
+- name: CacheRequired waits for the import | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/spvc-req-isvc, localmodelnamespacecache/spvc-req, pvc/spvc-req-pvc]
+    chk_intro: >-
+      An InferenceService annotated local-model-cache-policy: CacheRequired,
+      created before any cache for its source exists, must not download the
+      model from the source: the pod webhook rejects its pods. Once a
+      shared-PVC cache for the source is imported, the InferenceService is
+      bound to it without being edited, and its pod mounts the claim and
+      serves.
+    chk_scenarios:
+      - id: held
+        title: CacheRequired InferenceService, no cache yet
+        shape: "sklearn `spvc-req-isvc`, annotation `local-model-cache-policy: CacheRequired`"
+        expect: "pods rejected by the pod webhook (FailedCreate), no storage-initializer download"
+        files: [binding.txt]
+      - id: cache
+        title: Shared-PVC cache for the same source
+        shape: "PVC `spvc-req-pvc` + LocalModelNamespaceCache `spvc-req`"
+        expect: "Ready=True ImportSucceeded"
+        files: [cache-status.txt]
+      - id: served
+        title: Same InferenceService after the import
+        shape: "no edit; observed again"
+        expect: "bound to spvc-req; pod mounts spvc-req-pvc without storage-initializer; predicts"
+        files: [binding.txt, request.txt]
