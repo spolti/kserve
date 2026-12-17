@@ -31,6 +31,29 @@
       {{ (lookup('vars', suite_name ~ '_checks_only', default='') | string).split(',')
          | map('trim') | select | list }}
 
+# Checks with needs_rwx: true need a StorageClass whose claims accept
+# ReadWriteMany: -e mc_rwx_storage_class, else "nfs" when it exists
+# (-e enable_nfs_provisioner=true), else the minikube hostpath class (single
+# node, so every pod sees the same directory). Resolved once per run.
+- name: "{{ suite_title }} | find a ReadWriteMany storage class"
+  ansible.builtin.shell: |
+    if [ -n {{ mc_rwx_storage_class | default('') | quote }} ]; then echo {{ mc_rwx_storage_class | default('') | quote }}; exit 0; fi
+    if kubectl get storageclass nfs -o name >/dev/null 2>&1; then echo nfs; exit 0; fi
+    {% if cluster_type | default('') == 'minikube' %}
+    kubectl get storageclass -o jsonpath='{range .items[?(@.provisioner=="k8s.io/minikube-hostpath")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | head -1
+    {% endif %}
+  register: _rwx_sc
+  changed_when: false
+  failed_when: false
+  when:
+    - _rwx_storage_class is not defined
+    - suite_checks | selectattr('needs_rwx', 'defined') | selectattr('needs_rwx') | list | length > 0
+
+- name: "{{ suite_title }} | keep the ReadWriteMany storage class"
+  ansible.builtin.set_fact:
+    _rwx_storage_class: "{{ _rwx_sc.stdout | default('') | trim }}"
+  when: _rwx_sc.stdout is defined
+
 - name: "{{ suite_title }} | create evidence directory"
   ansible.builtin.file:
     path: "{{ _suite_dir }}"

@@ -10,6 +10,9 @@
 # Usage: security-scan.sh <repo_dir> <base_branch | diff_file>
 #   base_branch: diff BASE...HEAD in repo_dir (needs the merge base locally)
 #   diff_file:   scan an existing unified diff (e.g. from the GitHub/GitLab API)
+# Each finding names the file and line in repo_dir as <abs path>:<line> (a
+# clickable link in most terminals and IDEs). With PR_URL set to a GitHub pull
+# request URL, it also links to that line in the PR's Files tab.
 # Exit 0 = clean, Exit 1 = findings detected
 
 set -euo pipefail
@@ -18,10 +21,18 @@ REPO_DIR="${1:?Usage: security-scan.sh <repo_dir> <base_branch|diff_file>}"
 BASE_BRANCH="${2:-origin/master}"
 FINDINGS=()
 DIFF_FILE=$(mktemp)
+LINE_MAP=$(mktemp)
 
-trap 'rm -f "$DIFF_FILE"' EXIT
+trap 'rm -f "$DIFF_FILE" "$LINE_MAP"' EXIT
 
 cd "$REPO_DIR"
+REPO_ABS=$(pwd -P)
+
+# GitHub "Files changed" URL, for per-line links (empty for other forges).
+PR_FILES_URL=""
+if [[ "${PR_URL:-}" =~ ^https://github\.com/[^/]+/[^/]+/pull/[0-9]+ ]]; then
+    PR_FILES_URL="${BASH_REMATCH[0]}/files"
+fi
 if [ -f "$BASE_BRANCH" ]; then
     cp "$BASE_BRANCH" "$DIFF_FILE"
     BASE_BRANCH="the change's diff ($BASE_BRANCH)"
@@ -36,9 +47,50 @@ fi
 
 echo "[SCAN] Scanning PR diff against $BASE_BRANCH..."
 
+# Map each added line of the diff (its line number in the diff, as grep -n
+# reports it) to its file and line number in the new version of that file.
+awk '
+    /^diff --git / { next }
+    /^\+\+\+ /     { f = substr($0, 5); sub(/^b\//, "", f); next }
+    /^--- /         { next }
+    /^@@ /          { match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) - 1; next }
+    /^\+/           { n++; print NR "\t" f "\t" n; next }
+    /^ /            { n++; next }
+' "$DIFF_FILE" > "$LINE_MAP"
+
+# Rewrite "N:+content" grep -n matches as "<abs path>:<line>" plus the content
+# (and the GitHub link). Lines that are not added lines are kept as they are.
+annotate() {
+    local m n content entry path line
+    while IFS= read -r m; do
+        n=${m%%:*}
+        entry=$(awk -F'\t' -v n="$n" '$1 == n { print $2 "\t" $3; exit }' "$LINE_MAP")
+        if [ -z "$entry" ]; then
+            printf '    %s\n' "$m"
+            continue
+        fi
+        path=${entry%%$'\t'*}
+        line=${entry#*$'\t'}
+        content=${m#*:+}
+        content=$(printf '%s' "$content" | sed -E 's/^[[:space:]]+//' | cut -c1-200)
+        printf '    %s:%s\n' "$REPO_ABS/$path" "$line"
+        printf '        %s\n' "$content"
+        if [ -n "$PR_FILES_URL" ]; then
+            printf '        %s#diff-%sR%s\n' "$PR_FILES_URL" \
+                "$(printf '%s' "$path" | shasum -a 256 | cut -d' ' -f1)" "$line"
+        fi
+    done
+}
+
 add_finding() {
     local category="$1"
     local detail="$2"
+    # The matches follow the first literal \n: name their files and lines.
+    local head=${detail%%\\n*}
+    local body=${detail#*\\n}
+    if [ "$body" != "$detail" ]; then
+        detail="$head\n$(printf '%s\n' "$body" | annotate)"
+    fi
     FINDINGS+=("[$category] $detail")
 }
 

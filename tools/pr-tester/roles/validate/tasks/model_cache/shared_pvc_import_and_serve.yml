@@ -1,0 +1,82 @@
+---
+# Behavior: a LocalModelNamespaceCache with pvcRef imports the model once onto
+# the ReadWriteMany claim (Ready, ImportSucceeded, import record). An
+# InferenceService created afterwards for the same source is bound to the
+# cache, its pod mounts the claim without a storage-initializer download, and
+# it serves predictions.
+
+- name: Shared-PVC import and serve | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Shared-PVC import and serve
+
+- name: Shared-PVC import and serve | create the cache
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_cache.yml"
+  vars:
+    spc: {id: cache, pvc: spvc-serve-pvc, cache: spvc-serve}
+
+- name: Shared-PVC import and serve | create the InferenceService
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_isvc.yml"
+  vars:
+    si: {id: isvc, isvc: spvc-serve-isvc}
+  when: _spc.ready | bool
+
+- name: Shared-PVC import and serve | record results
+  vars:
+    _go: "{{ _spc.ready | bool }}"
+    _st: "{{ _si.state if _go | bool else {} }}"
+    _pod: "{{ (_st.pods | default([]) | selectattr('claims', 'contains', 'spvc-serve-pvc') | list | first) | default({}) }}"
+    _blocked: "{{ 'blocked: the cache is not Ready (see ' ~ _spc.evidence ~ ')' }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'cache imports onto the claim: Ready (ImportSucceeded) with an import record',
+            'result': 'PASS' if (_spc.ready | bool and _spc.imported | bool) else 'FAIL',
+            'detail': _spc.status if _spc.admitted | bool else ('rejected at admission: ' ~ _spc.admission),
+            'evidence': _spc.evidence},
+           {'check': 'no controller panic for the InferenceService',
+            'result': 'PASS' if (_go | bool and _si.panics | length == 0) else 'FAIL',
+            'detail': _blocked if not _go | bool else ('none in the controller log' if _si.panics | length == 0 else _si.panics[0]),
+            'evidence': _spc.evidence if not _go | bool else 'isvc/controller-panics-this-scenario-summary.txt'},
+           {'check': 'InferenceService is bound to the cache',
+            'result': 'PASS' if (_go | bool and _st.cache == 'spvc-serve') else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('bound to ' ~ _st.cache ~ ' (claim ' ~ (_st.pvc or '-') ~ ')') if _st.cache
+                      else ('not bound: ' ~ _st.status),
+            'evidence': _spc.evidence if not _go | bool else 'isvc/binding.txt'},
+           {'check': 'predictor pod mounts the claim, with no storage-initializer download',
+            'result': 'PASS' if (_go | bool and _pod and 'storage-initializer' not in _pod.init) else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('pod ' ~ _pod.name ~ ' mounts spvc-serve-pvc; init containers: ' ~ (_pod.init | join(' ') or 'none')) if _pod
+                      else ('no pod mounts spvc-serve-pvc; pods: ' ~ (_st.pods | map(attribute='name') | join(' ') or 'none')
+                            ~ '; init containers: ' ~ (_st.pods | map(attribute='init') | flatten | unique | join(' ') or 'none')),
+            'evidence': _spc.evidence if not _go | bool else 'isvc/binding.txt'},
+           {'check': 'InferenceService is Ready and predicts',
+            'result': 'PASS' if (_go | bool and _si.request_ok | bool) else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('response: ' ~ _si.request) if _si.outcome == 'ready'
+                      else ('not Ready within ' ~ spvc_isvc_timeout ~ 's: ' ~ _st.status),
+            'evidence': _spc.evidence if not _go | bool else ('isvc/request.txt' if _si.outcome == 'ready' else 'isvc/binding.txt')}
+         ] }}
+
+- name: Shared-PVC import and serve | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/spvc-serve-isvc, localmodelnamespacecache/spvc-serve, pvc/spvc-serve-pvc]
+    chk_intro: >-
+      A LocalModelNamespaceCache with pvcRef imports the model once onto a
+      ReadWriteMany claim and reports Ready (ImportSucceeded) with an import
+      record. An InferenceService created afterwards for the same source is
+      bound to the cache; its pod mounts the claim without a
+      storage-initializer download and serves predictions.
+    chk_scenarios:
+      - id: cache
+        title: Shared-PVC cache
+        shape: "PVC `spvc-serve-pvc` (ReadWriteMany) + LocalModelNamespaceCache `spvc-serve` (pvcRef)"
+        expect: "Ready=True ImportSucceeded, import record set"
+        files: [cache-status.txt, import-job.txt]
+      - id: isvc
+        title: InferenceService on the cached source
+        shape: "sklearn `spvc-serve-isvc`, storageUri = the cache's sourceModelUri"
+        expect: "bound to spvc-serve; pod mounts spvc-serve-pvc, no storage-initializer; predicts"
+        files: [binding.txt, request.txt]

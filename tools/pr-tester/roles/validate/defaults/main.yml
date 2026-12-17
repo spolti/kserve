@@ -274,6 +274,60 @@ model_cache_checks:
     tasks: model_cache/localmodel_node_gc.yml
     needs_install: [localmodel]
     enabled: true
+  # Shared-PVC LocalModelNamespaceCache (spec.pvcRef). Need a ReadWriteMany
+  # storage class (see run_suite.yml) and raw mode (sklearn InferenceService).
+  - id: shared-pvc-import-and-serve
+    title: Shared-PVC cache imports once and serves an InferenceService from the claim
+    tasks: model_cache/shared_pvc_import_and_serve.yml
+    raw_only: true
+    needs_rwx: true
+    needs_install: [kserve, localmodel]
+    enabled: true
+  - id: shared-pvc-selection-oldest-wins
+    title: Two shared-PVC caches for one source - the oldest wins and the binding is stable
+    tasks: model_cache/shared_pvc_selection_oldest_wins.yml
+    raw_only: true
+    needs_rwx: true
+    needs_install: [kserve, localmodel]
+    enabled: true
+  - id: cache-required-waits-for-import
+    title: CacheRequired InferenceService waits for the shared-PVC import, then serves from the claim
+    tasks: model_cache/cache_required_waits_for_import.yml
+    raw_only: true
+    needs_rwx: true
+    needs_install: [kserve, localmodel]
+    enabled: true
+  - id: fallback-to-source-default
+    title: Without a cache policy, a not-Ready shared-PVC cache does not block serving
+    tasks: model_cache/fallback_to_source_default.yml
+    raw_only: true
+    needs_rwx: true
+    needs_install: [kserve, localmodel]
+    enabled: true
+  - id: cache-policy-annotation-validated
+    title: local-model-cache-policy accepts only FallbackToSource or CacheRequired
+    tasks: model_cache/cache_policy_annotation_validated.yml
+    needs_install: [kserve, localmodel]
+    enabled: true
+
+# --- shared-PVC cache checks ---
+# Leave empty to auto-detect (see run_suite.yml); set to an RWX-capable class
+# on other clusters.
+mc_rwx_storage_class: ""
+# Small public model; the import Job and the sklearn runtime both read it.
+spvc_model_uri: "gs://kfserving-examples/models/sklearn/1.0/model"
+spvc_model_size: 1Gi
+spvc_pvc_size: 2Gi
+# Seconds to wait for an import (cache Ready) and for an InferenceService.
+spvc_import_timeout: 300
+spvc_isvc_timeout: 300
+# Seconds a CacheRequired InferenceService is watched while held.
+spvc_hold_timeout: 120
+# Updates sent to the InferenceService to re-run defaulting (selection check).
+spvc_reselect_rounds: 3
+spvc_isvc_resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {cpu: "1", memory: 1Gi}
 
 # --- localmodel-node-gc ---
 # Seconds to wait for LocalModelNodes to appear and to be garbage-collected.

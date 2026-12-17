@@ -11,6 +11,9 @@
 - name: Detect container driver
   ansible.builtin.include_tasks: minikube_driver_detect.yml
 
+- name: Resolve minikube memory
+  ansible.builtin.include_tasks: minikube_memory.yml
+
 - name: Check minikube status
   ansible.builtin.command: "{{ _minikube_cmd }} status --format=json"
   changed_when: false
@@ -31,7 +34,7 @@
     {{ role_path }}/../../scripts/live-run.sh --label "Starting minikube" --
     {{ _minikube_cmd }} start
     --cpus={{ minikube_cpus }}
-    --memory={{ minikube_memory }}
+    --memory={{ _minikube_memory_mb }}
     --driver={{ _resolved_driver }}
     {{ _addons_flag }}
     {{ _k8s_version_flag }}

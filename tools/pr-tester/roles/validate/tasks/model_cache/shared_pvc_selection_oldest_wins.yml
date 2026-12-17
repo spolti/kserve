@@ -1,0 +1,118 @@
+---
+# Behavior: with two Ready shared-PVC caches for the same source on two
+# claims, an InferenceService is bound to the oldest cache, whatever the API
+# list order, and stays bound to it when it is updated (defaulting runs again
+# on every update). The newer cache is named so that it sorts first by name.
+
+- name: Shared-PVC selection | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Shared-PVC selection
+
+- name: Shared-PVC selection | create the older cache
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_cache.yml"
+  vars:
+    spc: {id: older-cache, pvc: spvc-sel-pvc-older, cache: spvc-sel-zz-older}
+
+- name: Shared-PVC selection | keep the older cache
+  ansible.builtin.set_fact:
+    _spc_older: "{{ _spc }}"
+
+# Created after the older one is Ready, so its creationTimestamp is later.
+- name: Shared-PVC selection | create the newer cache
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_cache.yml"
+  vars:
+    spc: {id: newer-cache, pvc: spvc-sel-pvc-newer, cache: spvc-sel-aa-newer}
+  when: _spc_older.ready | bool
+
+- name: Shared-PVC selection | keep the newer cache
+  ansible.builtin.set_fact:
+    _spc_newer: "{{ _spc if _spc_older.ready | bool else {'ready': false} }}"
+
+- name: Shared-PVC selection | create the InferenceService
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/model_cache/spvc_isvc.yml"
+  vars:
+    si: {id: isvc, isvc: spvc-sel-isvc, request: false}
+  when: _spc_newer.ready | bool
+
+- name: Shared-PVC selection | update the InferenceService and read the binding each time
+  ansible.builtin.shell: |
+    ns={{ test_namespace | quote }}
+    for i in $(seq 1 {{ spvc_reselect_rounds | int }}); do
+      kubectl annotate inferenceservice spvc-sel-isvc -n "$ns" --overwrite kserve-pr-tester/reselect="$i" >/dev/null 2>&1
+      b=$(kubectl get inferenceservice spvc-sel-isvc -n "$ns" \
+            -o jsonpath='{.metadata.labels.internal\.serving\.kserve\.io/localmodel}' 2>/dev/null)
+      echo "update $i: bound to ${b:-<none>}"
+    done
+  register: _sel_rounds
+  changed_when: true
+  failed_when: false
+  when: _spc_newer.ready | bool and _si.admitted | bool
+
+- name: Shared-PVC selection | write the binding after each update
+  ansible.builtin.copy:
+    content: |
+      Binding after each update of spvc-sel-isvc (oldest cache: spvc-sel-zz-older):
+      {{ _sel_rounds.stdout | default('not run: ' ~ ('the caches are not both Ready' if not _spc_newer.ready | bool else 'the InferenceService was not admitted')) }}
+    dest: "{{ _chk_dir }}/reselect.txt"
+    mode: "0644"
+
+- name: Shared-PVC selection | record results
+  vars:
+    _go: "{{ _spc_newer.ready | bool }}"
+    _st: "{{ _si.state if _go | bool else {} }}"
+    _rounds: "{{ (_sel_rounds.stdout_lines | default([])) | map('regex_replace', '^update [0-9]+: bound to ', '') | list }}"
+    _not_ready: "{{ _spc_older if not _spc_older.ready | bool else _spc_newer }}"
+    _blocked: "{{ 'blocked: the caches are not both Ready (see ' ~ (_not_ready.evidence | default('older-cache/cache-status.txt')) ~ ')' }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'both caches import and become Ready',
+            'result': 'PASS' if _go | bool else 'FAIL',
+            'detail': ('older: ' ~ _spc_older.status ~ ' | newer: ' ~ _spc_newer.status) if _go | bool
+                      else ('older cache: ' ~ (_spc_older.status if _spc_older.admitted | bool else 'rejected at admission: ' ~ _spc_older.admission)) if not _spc_older.ready | bool
+                      else ('newer cache: ' ~ (_spc_newer.status if _spc_newer.admitted | bool else 'rejected at admission: ' ~ _spc_newer.admission)),
+            'evidence': 'older-cache/cache-status.txt' if _go | bool else (_not_ready.evidence | default('older-cache/cache-status.txt'))},
+           {'check': 'InferenceService is bound to the oldest cache (spvc-sel-zz-older), not the first by name',
+            'result': 'PASS' if (_go | bool and _st.cache == 'spvc-sel-zz-older') else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('bound to ' ~ (_st.cache or '<none>') ~ ' (claim ' ~ (_st.pvc or '-') ~ ')'),
+            'evidence': (_not_ready.evidence | default('older-cache/cache-status.txt')) if not _go | bool else 'isvc/binding.txt'},
+           {'check': 'binding stays on the oldest cache across ' ~ spvc_reselect_rounds ~ ' updates',
+            'result': 'PASS' if (_go | bool and _rounds | length > 0 and _rounds | unique == ['spvc-sel-zz-older']) else 'FAIL',
+            'detail': _blocked if not _go | bool
+                      else ('bindings after each update: ' ~ (_rounds | join(', ') or 'none read')),
+            'evidence': (_not_ready.evidence | default('older-cache/cache-status.txt')) if not _go | bool else 'reselect.txt'}
+         ] }}
+
+- name: Shared-PVC selection | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects:
+      - inferenceservice/spvc-sel-isvc
+      - localmodelnamespacecache/spvc-sel-aa-newer
+      - localmodelnamespacecache/spvc-sel-zz-older
+      - pvc/spvc-sel-pvc-newer
+      - pvc/spvc-sel-pvc-older
+    chk_intro: >-
+      Two Ready shared-PVC caches import the same source onto two claims. An
+      InferenceService for that source must be bound to the oldest cache
+      (creation time, then name), whatever the API list order, and stay
+      bound to it when it is updated, since defaulting runs on every update.
+      The newer cache is named to sort first by name.
+    chk_scenarios:
+      - id: older-cache
+        title: Older cache
+        shape: "`spvc-sel-zz-older` on `spvc-sel-pvc-older`, created first"
+        expect: "Ready"
+        files: [cache-status.txt]
+      - id: newer-cache
+        title: Newer cache
+        shape: "`spvc-sel-aa-newer` on `spvc-sel-pvc-newer`, created after the older one is Ready"
+        expect: "Ready"
+        files: [cache-status.txt]
+      - id: isvc
+        title: InferenceService on the shared source
+        shape: "sklearn `spvc-sel-isvc`, then updated {{ spvc_reselect_rounds }} times"
+        expect: "bound to spvc-sel-zz-older after creation and after every update"
+        files: [binding.txt]

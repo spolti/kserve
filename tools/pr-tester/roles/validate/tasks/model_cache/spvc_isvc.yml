@@ -1,0 +1,168 @@
+---
+# One sklearn InferenceService on the shared-PVC cache's source URI: create it
+# (or only observe it again), wait until it is Ready or, when asked, until the
+# pod webhook holds its pods, then read its local model cache binding.
+#
+# Expects si {id, isvc, annotations (optional), create (default true),
+# stop_when_held (default false), timeout (default spvc_isvc_timeout),
+# request (default true)}, and the frame facts (_chk_dir, _chk_label).
+#
+# Sets _si {id, admitted, admission, outcome (ready | held | timeout |
+# admission-rejected), state (spvc_isvc_state.py JSON), request, request_ok,
+# panics, evidence}.
+# Files under <check dir>/<id>/: input-isvc.yaml, admission-stderr.txt,
+# binding.txt, request.txt, plus the evidence kit's files.
+
+- name: "{{ _chk_label }} [{{ si.id }}] | start evidence"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: "{{ _chk_label }} [{{ si.id }}]"
+    ev_dir: "{{ _chk_dir }}/{{ si.id }}"
+
+- name: "{{ _chk_label }} [{{ si.id }}] | reset"
+  ansible.builtin.set_fact:
+    _si_create: {}
+    _si_wait: {}
+    _si_req: {}
+
+- name: "{{ _chk_label }} [{{ si.id }}] | create the InferenceService"
+  when: si.create | default(true)
+  block:
+    - name: "{{ _chk_label }} [{{ si.id }}] | write manifest"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'spvc-isvc.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-isvc.yaml"
+        mode: "0644"
+
+    - name: "{{ _chk_label }} [{{ si.id }}] | apply"
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl apply -f input-isvc.yaml > apply-output.txt 2> admission-stderr.txt
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _si_create
+      changed_when: true
+      failed_when: false
+
+# Observing an existing InferenceService (create: false) counts as admitted.
+- name: "{{ _chk_label }} [{{ si.id }}] | record admission"
+  ansible.builtin.set_fact:
+    _si_admitted: "{{ not (si.create | default(true)) or (_si_create.rc | default(1)) == 0 }}"
+    _si_stderr: "{{ _si_create.stderr | default('') }}"
+
+- name: "{{ _chk_label }} [{{ si.id }}] | wait for Ready{{ ' or held pods' if si.stop_when_held | default(false) else '' }}"
+  ansible.builtin.shell: |
+    ns={{ test_namespace | quote }}
+    r=$(kubectl get inferenceservice {{ si.isvc | quote }} -n "$ns" \
+          -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+    if [ "$r" = True ]; then echo ready; exit 0; fi
+    {% if si.stop_when_held | default(false) %}
+    if kubectl get events -n "$ns" --field-selector reason=FailedCreate \
+         -o jsonpath='{range .items[*]}{.involvedObject.name} {.message}{"\n"}{end}' 2>/dev/null \
+       | grep "^{{ si.isvc }}-predictor" | grep -qiE 'local model cache|LocalModelNamespaceCache'; then
+      echo held; exit 0
+    fi
+    {% endif %}
+    echo waiting
+  register: _si_wait
+  changed_when: false
+  failed_when: false
+  retries: "{{ ((si.timeout | default(spvc_isvc_timeout)) | int / 5) | round(0, 'ceil') | int }}"
+  delay: 5
+  until: _si_wait.stdout != 'waiting'
+  ignore_errors: true
+  when: _si_admitted | bool
+
+- name: "{{ _chk_label }} [{{ si.id }}] | read the binding, pods and gate events"
+  ansible.builtin.shell: |
+    cd {{ _ev_dir | quote }}
+    ns={{ test_namespace | quote }}
+    kubectl get inferenceservice {{ si.isvc | quote }} -n "$ns" -o json > isvc.json 2>/dev/null
+    kubectl get pods -n "$ns" -l serving.kserve.io/inferenceservice={{ si.isvc | quote }} -o json > pods.json 2>/dev/null
+    kubectl get events -n "$ns" -o json > events.json 2>/dev/null
+    python3 -I {{ (role_path ~ '/files/spvc_isvc_state.py') | quote }} {{ si.isvc | quote }} . > binding.txt 2>&1
+    head -1 binding.txt
+  register: _si_state
+  changed_when: false
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ si.id }}] | predict through the predictor Service"
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - exec
+      - -n
+      - "{{ test_namespace }}"
+      - "deployment/{{ si.isvc }}-predictor"
+      - -c
+      - kserve-container
+      - --
+      - python3
+      - -c
+      - |
+        import json, urllib.request as u, urllib.error as e
+        url = "http://{{ si.isvc }}-predictor.{{ test_namespace }}.svc.cluster.local/v1/models/{{ si.isvc }}:predict"
+        body = json.dumps({"instances": [[6.8, 2.8, 4.8, 1.4], [6.0, 3.4, 4.5, 1.6]]}).encode()
+        print("POST", url)
+        try:
+            r = u.urlopen(u.Request(url, data=body, headers={"Content-Type": "application/json"}), timeout=20)
+            print(r.status)
+            print(r.read(300).decode(errors="replace"))
+        except e.HTTPError as x:
+            print(x.code)
+            print(x.read(300).decode(errors="replace"))
+  register: _si_req
+  changed_when: false
+  failed_when: false
+  when:
+    - si.request | default(true)
+    - _si_wait.stdout | default('') == 'ready'
+
+- name: "{{ _chk_label }} [{{ si.id }}] | write the request evidence"
+  ansible.builtin.copy:
+    content: |
+      {% if _si_req.rc is defined %}
+      exit code: {{ _si_req.rc }}
+      {{ _si_req.stdout }}
+      {{ _si_req.stderr }}
+      {% else %}
+      Not sent: the InferenceService is not Ready ({{ _si_wait.stdout | default('not created') }}). See binding.txt.
+      {% endif %}
+    dest: "{{ _ev_dir }}/request.txt"
+    mode: "0644"
+  when: si.request | default(true)
+
+- name: "{{ _chk_label }} [{{ si.id }}] | collect evidence"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+  vars:
+    ev_label: "{{ _chk_label }} [{{ si.id }}]"
+    ev_objects: ["inferenceservice/{{ si.isvc }}", "deployment/{{ si.isvc }}-predictor"]
+    ev_match: ["{{ si.isvc }}"]
+    ev_isvc: "{{ si.isvc }}"
+    ev_deploy: "{{ si.isvc }}-predictor"
+    ev_pods_selector: "serving.kserve.io/inferenceservice={{ si.isvc }}"
+
+- name: "{{ _chk_label }} [{{ si.id }}] | summarize"
+  vars:
+    _admitted: "{{ _si_admitted | bool }}"
+    _empty: {ready: false, status: "no state", cache: "", cache_ns: "", pvc: "", policy: "", wait_intent: false, pods: [], held: []}
+    _lines: "{{ (_si_req.stdout | default('')).splitlines() }}"
+  ansible.builtin.set_fact:
+    _si:
+      id: "{{ si.id }}"
+      admitted: "{{ _admitted | bool }}"
+      admission: >-
+        {{ '' if _admitted | bool else (_si_stderr | trim
+           | regex_replace('^Error from server \([^)]*\): error when (creating|applying) "[^"]*": ', '')
+           | regex_replace('admission webhook "[^"]*" denied the request: ', '')
+           | regex_replace('\s+', ' ')) }}
+      outcome: >-
+        {{ 'admission-rejected' if not _admitted | bool
+           else (_si_wait.stdout | default('timeout') | replace('waiting', 'timeout')) }}
+      state: >-
+        {{ (_si_state.stdout | from_json) if (_si_state.stdout | default('')).startswith('{') else _empty }}
+      request: "{{ (_lines[1] | default('')) ~ ' ' ~ (_lines[2] | default('')) }}"
+      request_ok: "{{ (_lines[1] | default('')) == '200' }}"
+      panics: "{{ _ev.stdout_lines | default([]) }}"
+      evidence: "{{ si.id ~ '/' ~ ('binding.txt' if _admitted | bool else 'admission-stderr.txt') }}"

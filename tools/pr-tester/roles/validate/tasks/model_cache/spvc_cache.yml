@@ -1,0 +1,104 @@
+---
+# One shared-PVC cache: a ReadWriteMany PVC and a LocalModelNamespaceCache
+# with pvcRef, then wait until the cache is Ready or reports a reason that
+# will not change by itself.
+#
+# Expects spc {id, pvc, cache, pvc_size (optional), model_size (optional),
+# wait_ready (default true; false: stop at the first Ready condition)}, and
+# _chk_dir, _chk_label from frame_begin.yml.
+#
+# Sets _spc {id, admitted, admission, ready, reason, status, imported,
+# evidence} (evidence relative to the check directory).
+# Files under <check dir>/<id>/: input-cache.yaml, admission-stderr.txt,
+# cache-status.txt, pvc.yaml, import-job.txt, localmodel-controller.log.
+
+- name: "{{ _chk_label }} [{{ spc.id }}] | prepare"
+  ansible.builtin.set_fact:
+    _spc_dir: "{{ _chk_dir }}/{{ spc.id }}"
+    _spc_since: "{{ '%Y-%m-%dT%H:%M:%SZ' | strftime(now(utc=true).timestamp() - evidence_clock_skew | int, utc=true) }}"
+    _spc_apply: {}
+    _spc_wait: {}
+
+- name: "{{ _chk_label }} [{{ spc.id }}] | create scenario directory"
+  ansible.builtin.file:
+    path: "{{ _spc_dir }}"
+    state: directory
+    mode: "0755"
+
+- name: "{{ _chk_label }} [{{ spc.id }}] | write manifests"
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'spvc-cache.yml.j2') }}"
+    dest: "{{ _spc_dir }}/input-cache.yaml"
+    mode: "0644"
+
+- name: "{{ _chk_label }} [{{ spc.id }}] | create the PVC and the cache"
+  ansible.builtin.shell: |
+    cd {{ _spc_dir | quote }}
+    kubectl apply -f input-cache.yaml > apply-output.txt 2> admission-stderr.txt
+    rc=$?
+    cat admission-stderr.txt >&2
+    exit $rc
+  register: _spc_apply
+  changed_when: true
+  failed_when: false
+
+# Ready=True, or a reason the controller will not leave without a change.
+- name: "{{ _chk_label }} [{{ spc.id }}] | wait for the import"
+  ansible.builtin.shell: |
+    kubectl get localmodelnamespacecache {{ spc.cache | quote }} -n {{ test_namespace | quote }} \
+      -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null
+  register: _spc_wait
+  changed_when: false
+  failed_when: false
+  retries: "{{ (spvc_import_timeout | int / 5) | round(0, 'ceil') | int }}"
+  delay: 5
+  until: >-
+    _spc_wait.stdout.startswith('True')
+    or (not (spc.wait_ready | default(true)) and _spc_wait.stdout | trim | length > 0)
+    or (_spc_wait.stdout.split(' ') | last) in ['InsufficientCapacity', 'UnsupportedAccessMode',
+         'UnsupportedVolumeMode', 'ImportFailed', 'DestinationConflict', 'ImportJobConflict', 'PVCNotFound']
+  ignore_errors: true
+  when: _spc_apply.rc == 0
+
+- name: "{{ _chk_label }} [{{ spc.id }}] | collect cache evidence"
+  ansible.builtin.shell: |
+    cd {{ _spc_dir | quote }}
+    ns={{ test_namespace | quote }}
+    kubectl get localmodelnamespacecache {{ spc.cache | quote }} -n "$ns" -o json 2>&1 \
+      | python3 -I {{ (role_path ~ '/files/lmc_status.py') | quote }} > cache-status.txt 2>&1
+    kubectl get localmodelnamespacecache {{ spc.cache | quote }} -n "$ns" -o yaml > cache.yaml 2>&1
+    kubectl get pvc {{ spc.pvc | quote }} -n "$ns" -o yaml > pvc.yaml 2>&1
+    {
+      echo "Import Jobs for {{ spc.cache }} (expected name {{ spc.cache }}-import):"
+      kubectl get jobs -n "$ns" -o wide 2>&1 | grep -E "^NAME|{{ spc.cache }}" || echo "  none"
+      echo
+      kubectl describe job {{ (spc.cache ~ '-import') | quote }} -n "$ns" 2>&1 | tail -40
+      echo
+      echo "--- import pod log ---"
+      kubectl logs -n "$ns" job/{{ (spc.cache ~ '-import') | quote }} --all-containers --tail=200 2>&1
+    } > import-job.txt
+    kubectl logs -n {{ kserve_namespace | quote }} -l control-plane=kserve-localmodel-controller-manager \
+      --tail=-1 --prefix --since-time={{ _spc_since | quote }} > localmodel-controller.log 2>&1 || true
+    head -1 cache-status.txt
+  register: _spc_status
+  changed_when: false
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ spc.id }}] | summarize"
+  vars:
+    _admitted: "{{ _spc_apply.rc | default(1) == 0 }}"
+    _w: "{{ (_spc_wait.stdout | default('') | trim).split(' ') }}"
+  ansible.builtin.set_fact:
+    _spc:
+      id: "{{ spc.id }}"
+      admitted: "{{ _admitted | bool }}"
+      admission: >-
+        {{ '' if _admitted | bool else (_spc_apply.stderr | default('') | trim
+           | regex_replace('^Error from server \([^)]*\): error when (creating|applying) "[^"]*": ', '')
+           | regex_replace('admission webhook "[^"]*" denied the request: ', '')
+           | regex_replace('\s+', ' ')) }}
+      ready: "{{ _w[0] == 'True' }}"
+      reason: "{{ _w[1] | default('') }}"
+      status: "{{ _spc_status.stdout | default('') | trim }}"
+      imported: "{{ 'import record:' in (_spc_status.stdout | default('')) }}"
+      evidence: "{{ spc.id ~ '/' ~ ('cache-status.txt' if _admitted | bool else 'admission-stderr.txt') }}"

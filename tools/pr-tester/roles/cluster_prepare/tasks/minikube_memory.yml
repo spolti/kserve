@@ -1,0 +1,56 @@
+---
+# Resolve the memory (MB) minikube starts with.
+#
+# minikube_memory: auto (default) takes minikube_memory_auto_percent (80) of
+# the host's total memory. With the docker and podman drivers the container
+# engine can own less than the host (Docker Desktop VM, podman machine), and
+# minikube refuses more than the engine has, so the percentage is taken from
+# the smaller of the two. A number is used as-is.
+#
+# The size only applies when the cluster is created: an existing cluster
+# keeps its size until it is deleted (./pr-test.sh cleanup-minikube).
+#
+# Needs: _resolved_driver, gathered facts. Sets fact: _minikube_memory_mb
+
+# Docker reports .MemTotal, podman .Host.MemTotal; `docker` may be podman
+# (podman-docker), so try both whatever the driver is called.
+- name: Read container engine memory
+  ansible.builtin.shell: >-
+    {{ _resolved_driver }} info --format '{% raw %}{{.MemTotal}}{% endraw %}' 2>/dev/null
+    || {{ _resolved_driver }} info --format '{% raw %}{{.Host.MemTotal}}{% endraw %}' 2>/dev/null
+  changed_when: false
+  failed_when: false
+  register: _engine_mem
+  when:
+    - minikube_memory | string == 'auto'
+    - _resolved_driver in ['docker', 'podman']
+
+- name: Compute minikube memory
+  vars:
+    _engine_out: "{{ _engine_mem.stdout | default('') | trim }}"
+    _engine_mb: "{{ ((_engine_out | int) / 1048576) | int if _engine_out is match('^[0-9]+$') else 0 }}"
+    _host_mb: "{{ ansible_facts.memtotal_mb | default(0) | int }}"
+    _use_engine: "{{ (_engine_mb | int) > 0 and ((_host_mb | int) == 0 or (_engine_mb | int) < (_host_mb | int)) }}"
+    _base_mb: "{{ _engine_mb if _use_engine | bool else _host_mb }}"
+  ansible.builtin.set_fact:
+    _minikube_memory_mb: >-
+      {{ minikube_memory | int if minikube_memory | string != 'auto'
+         else ((_base_mb | int) * (minikube_memory_auto_percent | int) / 100) | int }}
+    _minikube_memory_source: >-
+      {{ 'set by minikube_memory' if minikube_memory | string != 'auto'
+         else (minikube_memory_auto_percent ~ '% of the ' ~ _resolved_driver ~ ' engine memory ' ~ _engine_mb
+               ~ 'MB, smaller than host ' ~ _host_mb ~ 'MB') if _use_engine | bool
+         else (minikube_memory_auto_percent ~ '% of host memory ' ~ _host_mb ~ 'MB') }}
+
+- name: Fail when minikube memory is too small
+  ansible.builtin.fail:
+    msg: >-
+      Minikube memory resolved to {{ _minikube_memory_mb }}MB
+      (minikube_memory={{ minikube_memory }}, {{ _minikube_memory_source | trim }});
+      minikube needs at least 2048MB. Set it explicitly:
+      ./pr-test.sh setup-minikube --minikube-memory MB, or -e minikube_memory=MB.
+  when: (_minikube_memory_mb | int) < 2048
+
+- name: Display minikube memory
+  ansible.builtin.debug:
+    msg: "Minikube memory: {{ _minikube_memory_mb }}MB ({{ _minikube_memory_source | trim }}); applies when the cluster is created"
