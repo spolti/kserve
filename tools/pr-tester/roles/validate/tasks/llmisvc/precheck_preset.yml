@@ -1,0 +1,41 @@
+---
+# Precheck for the llmisvc checks: the launch script of the installed
+# kserve-config-llm-template is the one in the tree under test. The checks
+# judge what that installed preset does; on a cluster where the install did
+# not apply the tree's presets (an earlier install left in place), every
+# result would describe the old presets instead.
+#
+# Writes preset-installed.json, preset-tree.json, preset-compare.txt into the
+# check directory and appends one precheck result to _chk_results.
+
+- name: "{{ _chk_label }} | compare the installed launch preset with the tree"
+  ansible.builtin.shell: |
+    d={{ _chk_dir | quote }}
+    src={{ (source_dir | default('') ~ '/config/llmisvcconfig/config-llm-template.yaml') | quote }}
+    kubectl get llminferenceserviceconfig kserve-config-llm-template -n {{ kserve_namespace | quote }} -o json \
+      > "$d/preset-installed.json" 2>&1 || true
+    if [ -f "$src" ]; then
+      kubectl create --dry-run=client -o json -f "$src" > "$d/preset-tree.json" 2>&1 || true
+    else
+      echo "not in the tree: $src" > "$d/preset-tree.json"
+    fi
+    python3 -I {{ role_path | quote }}/files/llmisvc_preset_compare.py "$d/preset-installed.json" "$d/preset-tree.json" \
+      > "$d/preset-compare.txt"
+    head -1 "$d/preset-compare.txt"
+  register: _ls_preset
+  changed_when: false
+  failed_when: false
+
+- name: "{{ _chk_label }} | record preset precheck"
+  vars:
+    _p: "{{ (_ls_preset.stdout | default('{}', true)) | from_json }}"
+  ansible.builtin.set_fact:
+    # Read by preset_dependent.yml.
+    _ls_preset_ok: "{{ _p.same | default(false) }}"
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'precheck: installed kserve-config-llm-template has the launch script of the tree under test',
+           'result': 'PASS' if _p.same | default(false) else 'FAIL',
+           'detail': _p.detail | default('comparison did not run: ' ~ (_ls_preset.stderr | default('') | truncate(200))),
+           'evidence': 'preset-compare.txt'
+         }] }}

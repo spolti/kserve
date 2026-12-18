@@ -1,0 +1,46 @@
+{# One LLMInferenceService whose main container runs the preset's launch script
+   with the stub vllm first on PATH. Expects ls_sc: {name, env, tracing}. #}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ls-stub-vllm
+  namespace: {{ test_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+data:
+  vllm: |
+{{ ls_stub_script | indent(4, true) }}
+---
+apiVersion: serving.kserve.io/v1alpha2
+kind: LLMInferenceService
+metadata:
+  name: {{ ls_sc.name }}
+  namespace: {{ test_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: kserve-pr-tester
+spec:
+  model:
+    uri: "{{ ls_model_uri }}"
+    name: "{{ ls_model_name }}"
+  replicas: 1
+  storageInitializer:
+    enabled: false
+{% if ls_sc.tracing | default(false) %}
+  tracing: {}
+{% endif %}
+  template:
+    containers:
+      - name: main
+        image: {{ ls_image }}
+        env: {{ ([{'name': 'PATH', 'value': '/opt/stub-vllm:/opt/app-root/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}]
+                 + (ls_sc.env | default([]))) | to_json }}
+        resources: {{ ls_resources | to_json }}
+        volumeMounts:
+          - name: stub-vllm
+            mountPath: /opt/stub-vllm
+            readOnly: true
+    volumes:
+      - name: stub-vllm
+        configMap:
+          name: ls-stub-vllm
+          defaultMode: 0755

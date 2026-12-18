@@ -1,0 +1,71 @@
+---
+# One blocked-pod-reason scenario: create the InferenceService, wait for
+# PredictorReady to report the pod failure, record three results.
+#
+# Expects:
+#   pr  {id, isvc, containers,
+#        reasons     acceptable PredictorReady reasons (the pod's own reason)
+#        token       text the PredictorReady message must contain
+#        token_desc  what the token shows, for the result name}
+#
+# Adds to _pr_seen[pr.id]: {created, reported}.
+
+- name: "{{ _chk_label }} [{{ pr.id }}] | run scenario"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: "{{ pr.id }}"
+      isvc: "{{ pr.isvc }}"
+      containers: "{{ pr.containers }}"
+
+- name: "{{ _chk_label }} [{{ pr.id }}] | wait for the pod failure on the status"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/pod_reason_wait.yml"
+  vars:
+    wr: {id: "{{ pr.id }}", isvc: "{{ pr.isvc }}", reasons: "{{ pr.reasons }}"}
+  when: _sc.outcome == 'created'
+
+- name: "{{ _chk_label }} [{{ pr.id }}] | state why there is no status to read"
+  ansible.builtin.copy:
+    content: |
+      Not read: no Deployment ({{ _sc.outcome }}): {{ _sc.reason }}
+      See {{ _sc.reason_evidence }}.
+    dest: "{{ _chk_dir }}/{{ pr.id }}/conditions.txt"
+    mode: "0644"
+  when: _sc.outcome != 'created'
+
+- name: "{{ _chk_label }} [{{ pr.id }}] | record results"
+  vars:
+    _created: "{{ _sc.outcome == 'created' }}"
+    _p: "{{ _wr.predictor if _created | bool else {} }}"
+    _r: "{{ _wr.ready if _created | bool else {} }}"
+    _reported: "{{ _created | bool and _p.status | default('') == 'False' and _p.reason | default('') in pr.reasons }}"
+    _cond: "{{ pr.id }}/conditions.txt"
+    _no_deploy: "blocked: no Deployment ({{ _sc.outcome }}): {{ _sc.reason }}"
+    _not_reported: "blocked: PredictorReady does not report the pod failure (see {{ pr.id }}/conditions.txt)"
+    _want: "{{ pr.reasons | join(' or ') }}"
+  ansible.builtin.set_fact:
+    _pr_seen: "{{ _pr_seen | combine({pr.id: {'created': _created | bool, 'reported': _reported | bool}}) }}"
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': pr.id ~ ': no controller panic for the InferenceService',
+            'result': 'PASS' if _sc.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _sc.panics | length == 0 else _sc.panics[0],
+            'evidence': pr.id ~ '/controller-panics-this-scenario-summary.txt'},
+           {'check': pr.id ~ ': PredictorReady=False with the pod reason (' ~ _want ~ ')',
+            'result': 'PASS' if _reported | bool else 'FAIL',
+            'detail': (('PredictorReady ' ~ _p.status | default('absent') ~ ' ' ~ _p.reason | default('') ~ ': '
+                        ~ _p.message | default('')) ~ ('' if _reported | bool else '; pod ' ~ _wr.pod)
+                        ~ ('' if _reported | bool else '; ' ~ _wr.waited))
+                      if _created | bool else _no_deploy,
+            'evidence': _cond if _created | bool else _sc.reason_evidence},
+           {'check': pr.id ~ ': PredictorReady message ' ~ pr.token_desc,
+            'result': 'PASS' if _reported | bool and pr.token in _p.message | default('') else 'FAIL',
+            'detail': ('message: ' ~ _p.message | default('')) if _reported | bool
+                      else (_not_reported if _created | bool else _no_deploy),
+            'evidence': _cond if _created | bool else _sc.reason_evidence},
+           {'check': pr.id ~ ': Ready=False keeps the predictor reason',
+            'result': 'PASS' if _reported | bool and _r.status | default('') == 'False' and _r.reason | default('') in pr.reasons else 'FAIL',
+            'detail': ('Ready ' ~ _r.status | default('absent') ~ ' ' ~ _r.reason | default('') ~ ': ' ~ _r.message | default(''))
+                      if _reported | bool else (_not_reported if _created | bool else _no_deploy),
+            'evidence': _cond if _created | bool else _sc.reason_evidence}
+         ] }}

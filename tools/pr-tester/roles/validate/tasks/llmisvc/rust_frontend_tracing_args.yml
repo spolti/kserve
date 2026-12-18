@@ -1,0 +1,105 @@
+---
+# Behavior: with tracing on (spec.tracing), the controller configures the
+# inference server's main container. The vLLM Rust frontend exits at startup
+# on --otlp-traces-endpoint and --collect-detailed-traces, so a container that
+# selects it (VLLM_USE_RUST_FRONTEND set to a non-zero integer in its env) gets
+# the OTEL_* env vars only (the managed Python engine behind the frontend
+# still reads them); a Python-frontend container gets both the env vars and
+# the arguments. Judged on the rendered workload Deployment; TLS is left as it is.
+
+- name: Rust frontend tracing args | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Rust frontend tracing args
+    chk_controller: llmisvc-controller-manager
+
+- name: Rust frontend tracing args | preset precheck
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/precheck_preset.yml"
+
+- name: Rust frontend tracing args [rust-tracing] | launch
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/launch_scenario.yml"
+  vars:
+    ls_sc:
+      id: rust-tracing
+      name: ls-rust-tracing
+      tracing: true
+      env: [{name: VLLM_USE_RUST_FRONTEND, value: "1"}]
+
+- name: Rust frontend tracing args [rust-tracing] | keep the scenario
+  ansible.builtin.set_fact:
+    _ls_runs: "{{ [_ls | combine({'id': 'rust-tracing', 'rust': true, 'label': 'Rust frontend (VLLM_USE_RUST_FRONTEND=1)'})] }}"
+
+- name: Rust frontend tracing args [python-tracing] | launch
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/launch_scenario.yml"
+  vars:
+    ls_sc: {id: python-tracing, name: ls-python-tracing, tracing: true, env: []}
+
+- name: Rust frontend tracing args [python-tracing] | keep the scenario
+  ansible.builtin.set_fact:
+    _ls_runs: "{{ _ls_runs + [_ls | combine({'id': 'python-tracing', 'rust': false, 'label': 'Python frontend'})] }}"
+
+- name: Rust frontend tracing args | record results
+  vars:
+    _j: "{{ item.judge }}"
+    _has: "{{ _j.main | default(false) }}"
+    _file: "{{ item.id }}/launch.txt"
+    _blocked: "{{ 'blocked: no workload Deployment with a main container: ' ~ item.reason ~ ' (see ' ~ item.reason_evidence ~ ')' }}"
+    _otel: "{{ _j.otel_env | default([]) }}"
+    _tracing_args: "{{ ([] + (['--otlp-traces-endpoint'] if _j.args_otlp | default(false) else [])
+                         + (['--collect-detailed-traces'] if _j.args_detailed | default(false) else [])) }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': item.label ~ ': no controller panic for the LLMInferenceService',
+            'result': 'PASS' if item.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if item.panics | length == 0 else item.panics[0],
+            'evidence': item.id ~ '/controller-panics-this-scenario-summary.txt'},
+           {'check': item.label ~ ': main container gets the OTEL_* env vars',
+            'result': 'PASS' if _has | bool and 'OTEL_EXPORTER_OTLP_ENDPOINT' in _otel else 'FAIL',
+            'detail': _blocked if not _has | bool
+                      else (_otel | join(', ')) if _otel | length > 0
+                      else 'no OTEL_* env var on the main container',
+            'evidence': _file if _has | bool else item.reason_evidence},
+           ({'check': item.label ~ ': main container gets no --otlp-traces-endpoint or --collect-detailed-traces',
+             'result': 'PASS' if _has | bool and _tracing_args | length == 0 else 'FAIL',
+             'detail': _blocked if not _has | bool
+                       else 'container args: ' ~ ((_j.container_args | default([]) | join(' ')) or '(none)') if _tracing_args | length == 0
+                       else ('passed ' ~ (_tracing_args | join(', ')) ~ ': the Rust frontend exits on them'),
+             'evidence': _file if _has | bool else item.reason_evidence}
+            if item.rust else
+            {'check': item.label ~ ': main container gets --otlp-traces-endpoint and --collect-detailed-traces',
+             'result': 'PASS' if _has | bool and _tracing_args | length == 2 else 'FAIL',
+             'detail': _blocked if not _has | bool
+                       else 'container args: ' ~ ((_j.container_args | default([]) | join(' ')) or '(none)'),
+             'evidence': _file if _has | bool else item.reason_evidence})
+         ] }}
+  loop: "{{ _ls_runs }}"
+  loop_control:
+    label: "{{ item.id }}"
+
+- name: Rust frontend tracing args | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    cp_cleanup: "{{ ls_cleanup }}"
+    chk_objects: [llminferenceservice/ls-rust-tracing, llminferenceservice/ls-python-tracing, configmap/ls-stub-vllm]
+    chk_intro: >-
+      With spec.tracing set, the llmisvc controller configures tracing on the
+      inference server's main container. The vLLM Rust frontend exits at
+      startup on --otlp-traces-endpoint and --collect-detailed-traces, so a
+      container selecting it (VLLM_USE_RUST_FRONTEND=1 in its env) must get
+      the OTEL_* env vars only; a Python-frontend container gets both the env
+      vars and the arguments. Judged on the rendered workload Deployment
+      (launch.txt also shows what the stub `vllm serve` received). The
+      tokenizer Deployment is not covered: it only exists with a router
+      scheduler that runs one.
+    chk_scenarios:
+      - id: rust-tracing
+        title: spec.tracing {}, VLLM_USE_RUST_FRONTEND=1
+        shape: "`spec.tracing: {}`, `main` env VLLM_USE_RUST_FRONTEND=1"
+        expect: "OTEL_* env on main; no --otlp-traces-endpoint, no --collect-detailed-traces"
+        files: [launch.txt, pod-state.txt, llmisvc-status.txt]
+      - id: python-tracing
+        title: spec.tracing {}, Python frontend
+        shape: "`spec.tracing: {}`, `main` without VLLM_USE_RUST_FRONTEND"
+        expect: "OTEL_* env on main; --otlp-traces-endpoint and --collect-detailed-traces in args"
+        files: [launch.txt, pod-state.txt, llmisvc-status.txt]

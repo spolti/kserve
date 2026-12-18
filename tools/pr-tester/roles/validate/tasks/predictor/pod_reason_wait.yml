@@ -1,0 +1,102 @@
+---
+# Waits for an InferenceService status, then snapshots its conditions and its
+# pods into <_chk_dir>/<wr.id>/conditions.txt. Used by blocked-pod-reason.
+#
+# Expects:
+#   wr  {id, isvc,
+#        reasons     PredictorReady reasons to wait for, or
+#        want_ready  wait for Ready=True instead}
+#   _chk_label, _chk_dir, cp_pod_reason_timeout
+#
+# Sets _wr (read from the snapshot taken after the wait, not from the poll):
+#   predictor  {status, reason, message} of PredictorReady ({} when absent)
+#   ready      {status, reason, message} of Ready
+#   ingress    {status, reason, message} of IngressReady
+#   pods       one line per pod, by name: "<pod>: <phase>; <failure>"
+#   pod        the first of them, or "no pod"
+#   waited     the wait outcome, one line
+
+- name: "{{ _chk_label }} [{{ wr.id }}] | wait for {{ 'Ready' if wr.want_ready | default(false) else 'PredictorReady ' ~ (wr.reasons | join(' or ')) }}"
+  ansible.builtin.command: >-
+    kubectl get inferenceservice {{ wr.isvc }} -n {{ test_namespace }}
+    -o jsonpath='{.status.conditions[?(@.type=="PredictorReady")].reason}{"|"}{.status.conditions[?(@.type=="Ready")].status}'
+  register: _wr_poll
+  changed_when: false
+  failed_when: false
+  retries: "{{ (cp_pod_reason_timeout | int / 5) | round(0, 'ceil') | int }}"
+  delay: 5
+  until: >-
+    ((_wr_poll.stdout | default('')).split('|') | last) == 'True'
+    if wr.want_ready | default(false)
+    else ((_wr_poll.stdout | default('')).split('|') | first) in wr.reasons
+  # Running out of retries marks the task failed; not reporting is an outcome.
+  ignore_errors: true
+
+- name: "{{ _chk_label }} [{{ wr.id }}] | snapshot InferenceService and pods"
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ wr.id) | quote }}
+    mkdir -p "$d"
+    kubectl get inferenceservice {{ wr.isvc | quote }} -n {{ test_namespace | quote }} -o json \
+      > "$d/isvc-snapshot.json" 2>/dev/null || echo '{}' > "$d/isvc-snapshot.json"
+    kubectl get pods -n {{ test_namespace | quote }} \
+      -l {{ ('serving.kserve.io/inferenceservice=' ~ wr.isvc) | quote }} -o json \
+      > "$d/pods-snapshot.json" 2>/dev/null || echo '{}' > "$d/pods-snapshot.json"
+  changed_when: false
+
+- name: "{{ _chk_label }} [{{ wr.id }}] | read the snapshot"
+  vars:
+    _isvc: "{{ lookup('file', _chk_dir ~ '/' ~ wr.id ~ '/isvc-snapshot.json') | from_json }}"
+    _pods: "{{ (lookup('file', _chk_dir ~ '/' ~ wr.id ~ '/pods-snapshot.json') | from_json)['items'] | default([]) | sort(attribute='metadata.name') }}"
+    _conds: "{{ _isvc.status.conditions | default([]) if _isvc.status is defined else [] }}"
+    _pod_lines: >-
+      {%- set out = [] -%}
+      {%- for p in _pods -%}
+        {%- set ns = namespace(fail='') -%}
+        {%- for c in p.status.conditions | default([]) -%}
+          {%- if c.type == 'PodScheduled' and c.status == 'False' and not ns.fail -%}
+            {%- set ns.fail = 'PodScheduled=False ' ~ (c.reason | default('')) ~ ': ' ~ (c.message | default('')) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- for s in (p.status.initContainerStatuses | default([])) + (p.status.containerStatuses | default([])) -%}
+          {%- if s.state.waiting is defined and not ns.fail -%}
+            {%- set ns.fail = s.name ~ ' waiting ' ~ (s.state.waiting.reason | default('')) ~ ': ' ~ (s.state.waiting.message | default('')) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {%- set _ = out.append(p.metadata.name ~ ': ' ~ (p.status.phase | default('?'))
+                               ~ ('; deleting' if p.metadata.deletionTimestamp is defined else '')
+                               ~ ('; ' ~ ns.fail if ns.fail else '')) -%}
+      {%- endfor -%}
+      {{ out | join(' @@POD@@ ') }}
+  ansible.builtin.set_fact:
+    _wr:
+      predictor: "{{ _conds | selectattr('type', 'equalto', 'PredictorReady') | first | default({}) }}"
+      ready: "{{ _conds | selectattr('type', 'equalto', 'Ready') | first | default({}) }}"
+      ingress: "{{ _conds | selectattr('type', 'equalto', 'IngressReady') | first | default({}) }}"
+      pods: "{{ _pod_lines.split(' @@POD@@ ') | reject('equalto', '') | list }}"
+      pod: "{{ _pod_lines.split(' @@POD@@ ') | reject('equalto', '') | first | default('no pod') }}"
+      # failed_when: false hides running out of retries, so judge the last poll.
+      waited: >-
+        {{ ('reached after ' ~ ((_wr_poll.attempts | default(1) | int - 1) * 5) ~ 's of polling')
+           if (((_wr_poll.stdout | default('')).split('|') | last) == 'True'
+               if wr.want_ready | default(false)
+               else ((_wr_poll.stdout | default('')).split('|') | first) in wr.reasons)
+           else ('not reached within ' ~ cp_pod_reason_timeout ~ 's; last poll: ' ~ (_wr_poll.stdout | default('') or 'no status')) }}
+
+- name: "{{ _chk_label }} [{{ wr.id }}] | write conditions.txt"
+  ansible.builtin.copy:
+    content: |
+      Waited for {{ 'Ready=True' if wr.want_ready | default(false) else 'PredictorReady reason ' ~ (wr.reasons | join(' or ')) }}: {{ _wr.waited }}
+
+      Conditions after the wait:
+      {% for name, c in [('PredictorReady', _wr.predictor), ('Ready', _wr.ready), ('IngressReady', _wr.ingress)] %}
+        {{ name }}: {{ (c.status | default('absent')) ~ ' ' ~ (c.reason | default('')) ~ (': ' ~ c.message if c.message | default('') else '') }}
+      {% endfor %}
+
+      Pods (by name):
+      {% for line in _wr.pods %}
+        {{ line }}
+      {% else %}
+        none
+      {% endfor %}
+    dest: "{{ _chk_dir }}/{{ wr.id }}/conditions.txt"
+    mode: "0644"

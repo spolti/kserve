@@ -146,6 +146,14 @@
     suite_checks: "{{ runtime_checks }}"
   when: run_runtime_tests | bool
 
+- name: Run LLMInferenceService checks
+  ansible.builtin.include_tasks: run_suite.yml
+  vars:
+    suite_name: llmisvc
+    suite_title: LLMInferenceService checks
+    suite_checks: "{{ llmisvc_checks }}"
+  when: run_llmisvc_tests | bool
+
 - name: Fail if a check suite failed
   ansible.builtin.fail:
     msg: "Failed check suites: {{ _suites_failed | join('; ') }}"

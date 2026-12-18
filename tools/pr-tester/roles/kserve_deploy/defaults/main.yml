@@ -1,3 +1,7 @@
 deployment_mode: raw
 deploy_timeout: 600
+# Run kserve-install.sh with FORCE_UPGRADE=true, so a cluster that already
+# has KServe gets the tree's CRDs, overlays and LLMInferenceServiceConfig
+# presets re-applied (nothing is uninstalled) instead of keeping the old ones.
+kserve_install_force_upgrade: true
 kserve_namespace: kserve

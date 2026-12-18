@@ -1,0 +1,119 @@
+---
+# Behavior: a service that does not select the vLLM Rust frontend (variable
+# unset, or VLLM_USE_RUST_FRONTEND=0) keeps the full launch argument set:
+# --root-path /<namespace>/<name> and, with TLS on, --enable-ssl-refresh next
+# to --ssl-certfile. Guards the default path against changes made for the
+# Rust frontend. Run with LLMInferenceService TLS on (tls_on.yml).
+
+- name: Python frontend launch args | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Python frontend launch args
+    chk_controller: llmisvc-controller-manager
+
+- name: Python frontend launch args | preset precheck
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/precheck_preset.yml"
+
+- name: Python frontend launch args | run with TLS on
+  block:
+    - name: Python frontend launch args | turn TLS on
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/tls_on.yml"
+
+    - name: Python frontend launch args [env-unset] | launch
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/launch_scenario.yml"
+      vars:
+        ls_sc: {id: env-unset, name: ls-python-args, env: []}
+
+    - name: Python frontend launch args [env-unset] | keep the scenario
+      ansible.builtin.set_fact:
+        _ls_runs: "{{ [_ls | combine({'id': 'env-unset', 'name': 'ls-python-args', 'label': 'VLLM_USE_RUST_FRONTEND unset'})] }}"
+
+    - name: Python frontend launch args [env-zero] | launch
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/launch_scenario.yml"
+      vars:
+        ls_sc:
+          id: env-zero
+          name: ls-rust-zero
+          env: [{name: VLLM_USE_RUST_FRONTEND, value: "0"}]
+
+    - name: Python frontend launch args [env-zero] | keep the scenario
+      ansible.builtin.set_fact:
+        _ls_runs: "{{ _ls_runs + [_ls | combine({'id': 'env-zero', 'name': 'ls-rust-zero', 'label': 'VLLM_USE_RUST_FRONTEND=0'})] }}"
+  always:
+    - name: Python frontend launch args | restore TLS
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/tls_restore.yml"
+
+- name: Python frontend launch args | record results
+  vars:
+    _r: "{{ item }}"
+    _j: "{{ item.judge }}"
+    _launched: "{{ item.outcome == 'launched' }}"
+    _blocked: "{{ 'blocked: vllm serve was not launched (see ' ~ item.reason_evidence ~ ')' }}"
+    _file: "{{ item.id }}/launch.txt"
+    _want_root: "/{{ test_namespace }}/{{ item.name }}"
+    _args: "{{ _j.serve_args | default([]) }}"
+    _root_value: "{{ _args[_args.index('--root-path') + 1] | default('') if '--root-path' in _args else '' }}"
+    _tls: "{{ _ls_tls.enabled | default(false) | bool and _j.tls_rendered | default(false) }}"
+    _tls_blocked: >-
+      {{ 'blocked: TLS is off (-e ls_enable_tls=false), so the TLS arguments are never rendered (see tls-setting.txt)'
+         if not _ls_tls.enabled | default(false) | bool
+         else 'blocked: the rendered launch script has no TLS arguments although TLS was on (see ' ~ item.id ~ '/launch.txt)' }}
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': item.label ~ ': no controller panic for the LLMInferenceService',
+            'result': 'PASS' if item.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if item.panics | length == 0 else item.panics[0],
+            'evidence': item.id ~ '/controller-panics-this-scenario-summary.txt'},
+           {'check': item.label ~ ': the launch script reaches vllm serve',
+            'result': 'PASS' if _launched | bool else 'FAIL',
+            'detail': ('vllm serve ' ~ (_args | join(' '))) if _launched | bool else item.reason,
+            'evidence': _file if _launched | bool else item.reason_evidence},
+           {'check': item.label ~ ': vllm serve receives --root-path ' ~ _want_root,
+            'result': 'PASS' if _launched | bool and _root_value == _want_root else 'FAIL',
+            'detail': _blocked if not _launched | bool
+                      else ('--root-path ' ~ _root_value) if _root_value | length > 0
+                      else '--root-path missing',
+            'evidence': _file if _launched | bool else item.reason_evidence},
+           {'check': item.label ~ ': vllm serve receives --enable-ssl-refresh and --ssl-certfile (TLS on)',
+            'result': 'PASS' if _launched | bool and _tls | bool and _j.ssl_refresh | default(false) and _j.ssl_certfile | default(false) else 'FAIL',
+            'detail': _blocked if not _launched | bool
+                      else _tls_blocked if not _tls | bool
+                      else 'both passed' if _j.ssl_refresh and _j.ssl_certfile
+                      else ('missing: ' ~ ([] + (['--enable-ssl-refresh'] if not _j.ssl_refresh else []) + (['--ssl-certfile'] if not _j.ssl_certfile else [])) | join(', ')),
+            'evidence': _file if _launched | bool else item.reason_evidence}
+         ] }}
+  loop: "{{ _ls_runs | default([]) }}"
+  loop_control:
+    label: "{{ item.id }}"
+
+- name: Python frontend launch args | results that depend on the installed preset
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/preset_dependent.yml"
+  vars:
+    ls_dep_pattern: ": vllm serve receives"
+
+- name: Python frontend launch args | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    cp_cleanup: "{{ ls_cleanup }}"
+    chk_objects: [llminferenceservice/ls-python-args, llminferenceservice/ls-rust-zero, configmap/ls-stub-vllm]
+    chk_intro: >-
+      An LLMInferenceService that does not select the vLLM Rust frontend
+      (VLLM_USE_RUST_FRONTEND unset or 0) keeps the full launch argument set:
+      --root-path /<namespace>/<name> and, with TLS on, --enable-ssl-refresh
+      with --ssl-certfile. The service runs the installed preset's real launch
+      script; a stub `vllm` first on PATH prints what `vllm serve` receives
+      (launch.txt). LLMInferenceService TLS is on for the check
+      (tls-setting.txt); preset-compare.txt shows the installed preset is the
+      tree's.
+    chk_scenarios:
+      - id: env-unset
+        title: VLLM_USE_RUST_FRONTEND unset, TLS on
+        shape: "`main` without VLLM_USE_RUST_FRONTEND, stub vllm"
+        expect: "vllm serve with --root-path /<ns>/ls-python-args, --enable-ssl-refresh, --ssl-certfile"
+        files: [launch.txt, pod-state.txt, llmisvc-status.txt]
+      - id: env-zero
+        title: VLLM_USE_RUST_FRONTEND=0, TLS on
+        shape: "`main` env VLLM_USE_RUST_FRONTEND=0, stub vllm"
+        expect: "vllm serve with --root-path /<ns>/ls-rust-zero, --enable-ssl-refresh, --ssl-certfile"
+        files: [launch.txt, pod-state.txt, llmisvc-status.txt]

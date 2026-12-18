@@ -5,7 +5,8 @@
 #
 # Expects ev_run_dir, ev_run_match (object names the scenarios judge), and
 # the ev_controller_* facts.
-# Sets _ev_run: {restarts: "same" or "changed: ...", unattributed: [summary lines]}
+# Sets _ev_run: {restarts: "same[ (gone during the check ...)]" or "changed: ...",
+#                unattributed: [summary lines]} (files/restart_compare.py)
 
 - name: "{{ ev_label | default('check') }} | collect run-wide controller evidence"
   ansible.builtin.shell: |
@@ -26,11 +27,9 @@
     kubectl get pods -n "$kns" -l "$sel" \
       -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[*].restartCount}{"\n"}{end}' \
       > "$d/controller-restarts-end.txt" 2>&1
-    if cmp -s "$d/controller-restarts-start.txt" "$d/controller-restarts-end.txt"; then
-      echo "same"
-    else
-      echo "changed: $(tr '\n' ' ' < "$d/controller-restarts-start.txt")-> $(tr '\n' ' ' < "$d/controller-restarts-end.txt")"
-    fi
+    # Per pod: a pod that only went away (an earlier rollout finishing) is
+    # not a restart; a higher restart count or a new pod is.
+    $py/restart_compare.py "$d/controller-restarts-start.txt" "$d/controller-restarts-end.txt"
     cat "$d/controller-panics-unattributed-summary.txt"
   register: _ev_run_end
   changed_when: false

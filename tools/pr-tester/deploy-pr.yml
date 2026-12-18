@@ -15,7 +15,8 @@
 #   -e skip_security_scan=true
 #   -e enable_copilot_review=true     (posts @copilot review comment on the GitHub PR)
 #   -e auto_detect_components=false    (disable auto-detection, use manual config)
-#   -e models_to_deploy='["sklearn-iris","xgboost-iris"]'
+#   -e '{"models_to_deploy": ["sklearn-iris","xgboost-iris"]}'
+#                                      (lists need the JSON form: key=[...] arrives as a string)
 #   -e deploy_canary_model=true          (add sklearn canary ISVC with canary revisions)
 #   -e run_ssrf_tests=true               (run HTTP(S) storageUri SSRF admission/runtime checks)
 #   -e run_predictor_tests=true          (every predictor check; evidence under <sandbox>/evidence/predictor)
@@ -40,6 +41,19 @@
           pr_url is required. Usage:
             ansible-playbook deploy-pr.yml -e pr_url=https://github.com/kserve/kserve/pull/1234
             ansible-playbook deploy-pr.yml -e pr_url=https://HOST/GROUP/PROJECT/-/merge_requests/NUMBER
+
+    # -e key=[...] gives a string, not a list, and extra vars outrank anything
+    # the playbook could set to convert it, so stop before a loop trips on it.
+    - name: Validate list variables
+      ansible.builtin.assert:
+        that:
+          - lookup('vars', item, default=[]) is not string
+        fail_msg: |
+          {{ item }} must be a list, but it is the string {{ lookup('vars', item) | to_json }}.
+          -e {{ item }}=[...] always gives a string; pass the JSON form instead:
+            -e '{"{{ item }}": ["a", "b"]}'     (an empty list: -e '{"{{ item }}": []}')
+        quiet: true
+      loop: [models_to_deploy, images_to_build, kserve_install_types]
 
     - name: Auto-detect container engine
       when: engine == 'auto'
