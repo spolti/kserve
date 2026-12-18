@@ -35,6 +35,14 @@
     ENGINE: "{{ engine }}"
     SET_KSERVE_VERSION: "{{ pr_image_tag }}"
     USE_LOCAL_CHARTS: "true"
+    # On a cluster that already has KServe, the install scripts log "already
+    # installed" and apply nothing, leaving the previous tree's CRDs, overlays
+    # and LLMInferenceServiceConfig presets (and no controller for a newly
+    # requested type). FORCE_UPGRADE re-applies the tree's manifests over them
+    # without uninstalling. It is read from the environment by
+    # hack/setup/infra/manage.kserve-{kustomize,helm}.sh; kserve-install.sh
+    # has no flag for it.
+    FORCE_UPGRADE: "{{ 'true' if kserve_install_force_upgrade | default(true) | bool else 'false' }}"
   timeout: "{{ deploy_timeout }}"
 
 - name: Patch controller deployments to use PR-built images

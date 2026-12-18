@@ -98,6 +98,23 @@
   changed_when: false
   when: "'llmisvc' in kserve_install_types"
 
+# rollout status returns once the new pods are ready; the old ones can still
+# be terminating for their grace period. Checks that watch the controller
+# would otherwise start with a pod that disappears under them.
+- name: Wait for old controller pods to finish terminating
+  ansible.builtin.shell: |
+    kubectl get pods -n {{ kserve_namespace }} \
+      -l 'control-plane in (kserve-controller-manager,llmisvc-controller-manager,kserve-localmodel-controller-manager)' \
+      -o jsonpath='{range .items[?(@.metadata.deletionTimestamp)]}{.metadata.name}{"\n"}{end}'
+  register: _terminating_controllers
+  changed_when: false
+  failed_when: false
+  retries: 24
+  delay: 5
+  until: _terminating_controllers.stdout | trim | length == 0
+  # Still terminating after two minutes: go on, the checks judge restarts per pod.
+  ignore_errors: true
+
 - name: Wait for webhook to become reachable
   ansible.builtin.shell: |
     kubectl get endpoints kserve-webhook-server-service -n {{ kserve_namespace }} \

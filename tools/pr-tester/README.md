@@ -121,14 +121,16 @@ The GitLab path is read-only: it never comments on, approves or pushes to the MR
 | `--skip-scan` | `-e skip_security_scan=true` | `false` | Skip security scan of PR diff |
 | `--copilot` | `-e enable_copilot_review=true` | `false` | Post a `@copilot` review request comment on the GitHub PR (requires Copilot code review enabled on the repo) |
 | `--canary` | `-e deploy_canary_model=true` | `false` | Deploy the canary example InferenceService (sklearn with multiple canary revisions) |
-| `--models LIST` | `-e '{"models_to_deploy": [...]}'` | `sklearn-iris` | Models to deploy |
+| `--models LIST` | `-e '{"models_to_deploy": [...]}'` | `sklearn-iris` | Models to deploy; `--models none` deploys none |
+| `--no-models` | `-e '{"models_to_deploy": []}'` | — | Deploy no model, e.g. when a smoke model does not fit the cluster; check suites still run |
 | `--ssrf-tests` | `-e run_ssrf_tests=true` | `false` | Run the HTTP(S) storageUri SSRF checks (see [SSRF checks](#ssrf-checks)) |
 | `--predictor-tests` (alias `--custom-predictor-tests`) | `-e run_predictor_tests=true` | `false` | Run every [predictor check](#predictor-checks), with evidence |
 | `--model-cache-tests` (alias `--localmodel-node-gc-tests`) | `-e run_model_cache_tests=true` | `false` | Run every [model cache check](#model-cache-checks), with evidence |
 | `--logger-tests` | `-e run_logger_tests=true` | `false` | Run every [logger check](#logger-checks), with evidence |
 | `--agent-tests` | `-e run_agent_tests=true` | `false` | Run every [agent check](#agent-checks) (serverless mode), with evidence |
 | `--runtime-tests` | `-e run_runtime_tests=true` | `false` | Run every [runtime check](#runtime-checks) inside the deployed InferenceServices, with evidence |
-| — | `-e <suite>_checks_only=id1,id2` (`predictor`, `model_cache`, `logger`, `agent`, `runtime`) | all | Run a subset of a [check suite](#check-suites) |
+| `--llmisvc-tests` | `-e run_llmisvc_tests=true` | `false` (on for LLMISvc PRs) | Run every [LLMInferenceService check](#llminferenceservice-checks), with evidence |
+| — | `-e <suite>_checks_only=id1,id2` (`predictor`, `model_cache`, `logger`, `agent`, `runtime`, `llmisvc`) | all | Run a subset of a [check suite](#check-suites) |
 | — | `-e mc_rwx_storage_class=NAME` | auto | StorageClass for the ReadWriteMany claims of the [shared-PVC cache checks](#shared-pvc-cache-checks). Auto-detection uses `nfs` when it exists (`./pr-test.sh setup-minikube --nfs` creates it), otherwise the minikube hostpath class. On other clusters, set it to an RWX-capable class (NFS, CephFS, ...), or those checks are reported as SKIP. |
 
 ### Examplessecu
@@ -139,6 +141,9 @@ The GitLab path is read-only: it never comments on, approves or pushes to the MR
 
 # Deploy with multiple models
 ./pr-test.sh deploy https://github.com/kserve/kserve/pull/1234 --models sklearn-iris,xgboost-iris
+
+# Deploy no model, only run the check suites
+./pr-test.sh deploy https://github.com/kserve/kserve/pull/6851 --cluster minikube --engine podman --no-models
 
 # Deploy to existing OpenShift cluster
 ./pr-test.sh deploy https://github.com/kserve/kserve/pull/1234 --cluster openshift
@@ -259,7 +264,7 @@ Loads the built images into the cluster's registry so deployments can pull them.
 Installs KServe controllers and dependencies into the cluster.
 
 - For Kind with all components: uses `make deploy-dev` for a full development deployment
-- Otherwise: uses `hack/kserve-install.sh --type <types>` to install only the needed controllers
+- Otherwise: uses `hack/kserve-install.sh --type <types>` to install only the needed controllers. It runs with `FORCE_UPGRADE=true`: on a cluster that already has KServe (a reused minikube), the install scripts would otherwise log "already installed" and apply nothing, leaving the previous tree's CRDs, configs and LLMInferenceServiceConfig presets, and no controller for a newly requested type. The upgrade re-applies the tree's manifests without uninstalling. `-e kserve_install_force_upgrade=false` restores the skip.
 - Installs infrastructure dependencies based on detected components (cert-manager for core, Gateway API + LWS + Envoy Gateway for LLMISvc)
 - Patches controller deployments to use the PR-built images
 - Points the agent, router and storage-initializer entries in `inferenceservice-config`, and the `default` ClusterStorageContainer, at the PR-built images. The controller reads these images from there, not from environment variables. The ClusterStorageContainer decides the storage-initializer image for `gs://`, `s3://`, `hf://` and `http(s)://` URIs.
@@ -391,6 +396,7 @@ Checks are grouped into suites, and **one flag runs every check of a suite**. A 
 | logger | `--logger-tests` | `run_logger_tests` | `<sandbox>/evidence/logger/summary.md` |
 | agent | `--agent-tests` | `run_agent_tests` | `<sandbox>/evidence/agent/summary.md` |
 | runtime | `--runtime-tests` | `run_runtime_tests` | `<sandbox>/evidence/runtime/summary.md` |
+| llmisvc | `--llmisvc-tests` (on automatically for LLMISvc PRs) | `run_llmisvc_tests` | `<sandbox>/evidence/llmisvc/summary.md` |
 
 ```bash
 ./pr-test.sh deploy https://github.com/kserve/kserve/pull/1234 --cluster minikube --predictor-tests
@@ -409,12 +415,14 @@ How a suite runs (`roles/validate/tasks/run_suite.yml`):
 - The console shows the same PASS / FAIL / SKIP list, with the evidence path for each result.
 - Evidence stays after cleanup.
 
-The registries (`predictor_checks`, `model_cache_checks`, `logger_checks`, `agent_checks`, `runtime_checks`) are in `roles/validate/defaults/main.yml`.
+The registries (`predictor_checks`, `model_cache_checks`, `logger_checks`, `agent_checks`, `runtime_checks`, `llmisvc_checks`) are in `roles/validate/defaults/main.yml`.
+
+A suite can also be turned on by auto-detection: a component in `roles/pr_analyze/defaults/main.yml` lists it under `suites`, and a PR touching that component runs it. `-e run_<suite>_tests=false` still turns it off.
 
 ### Adding a check
 
 1. Name it after the behavior, not the PR, and write the expectation so that every correct implementation passes.
-2. Write the task file under `roles/validate/tasks/<suite>/`. It receives `suite_check` (its registry entry) and `suite_check_dir` (its evidence directory, already created). Predictor checks start with `predictor/frame_begin.yml` and end with `predictor/frame_end.yml`, which handle the precheck, the run-wide controller results, cleanup, `summary.md` and the hand-off. For each InferenceService they call `predictor/isvc_scenario.yml`, which sets `_sc` (outcome, containers, target port, readiness, InferenceService status, panics). See `missing_kserve_container.yml` for the smallest example.
+2. Write the task file under `roles/validate/tasks/<suite>/`. It receives `suite_check` (its registry entry) and `suite_check_dir` (its evidence directory, already created). Predictor checks start with `predictor/frame_begin.yml` and end with `predictor/frame_end.yml`, which handle the precheck, the run-wide controller results, cleanup, `summary.md` and the hand-off. Pass `chk_controller: llmisvc-controller-manager` (or another control-plane label value) to `frame_begin.yml` when the check is about another controller; the llmisvc checks do. For each InferenceService they call `predictor/isvc_scenario.yml`, which sets `_sc` (outcome, containers, target port, readiness, InferenceService status, panics). See `missing_kserve_container.yml` for the smallest example.
 3. Results are `{check, result: PASS|FAIL, detail, evidence}` with `evidence` relative to the check directory. Put the observed fact in `detail` (the status message, the container list, the panic line), not the step the check was on. Never call `fail` from a check.
 4. Outside the predictor frame, use the evidence kit directly. Set the `ev_controller_ns`, `ev_controller_selector` and `ev_controller_container` facts, call `tasks/evidence/begin.yml` before each scenario and `tasks/evidence/collect.yml` in its `always:`. `collect.yml` saves the controller log since the scenario started, restart counts, panic lines with a readable summary (`files/panic_summary.py`, registered as `_ev.stdout`), `isvc-status.txt` (`files/isvc_status.py`), object YAML, pods and events.
 5. Add the entry to the suite registry: `id`, `title`, `tasks`, and optionally `raw_only`, `serverless_only`, `needs_rwx`, `needs_install`, `enabled`.
@@ -432,6 +440,7 @@ CustomPredictor container handling. All of them run in raw mode only and need th
 | `defaulter-no-duplicate-names` | `[<unnamed>, kserve-container]`, server-side dry-run | never admitted with two `kserve-container`s; a rejection at admission passes (the message is recorded) |
 | `transformer-storage-uri-rejected` | `[transformer-container (STORAGE_URI), my-predictor]` | rejected at admission with `storage uri should not be specified in transformer container` |
 | `collocated-transformer` | `[kserve-container, transformer-container]` | no panic; Deployment containers `kserve-container transformer-container` |
+| `blocked-pod-reason` | `kserve-container` that cannot run: unresolvable image registry, impossible CPU request, `exit 1`, image name `bad%image`; then the first one fixed | PredictorReady and Ready False with the pod's reason (`ErrImagePull`/`ImagePullBackOff`, `Unschedulable`, `CrashLoopBackOff`, `InvalidImageName`) and its message, `%` unchanged; Ready True once the image is fixed. Waits `cp_pod_reason_timeout` (120s) per scenario; `conditions.txt` has the conditions and each pod's failure after the wait |
 
 Every predictor check also records the precheck that the controller image is the PR build, plus two run-wide results: no panic naming anything other than the check's own objects, and no controller restart.
 
@@ -471,6 +480,24 @@ KServe Python SDK behavior inside already deployed InferenceServices, any Python
 | `sync-predict-slow-warning` | An inline sync predict over the threshold logs one warning (model, handler, elapsed, threshold) per interval; fast and async calls do not; threshold 0 disables it, interval 0 warns every time; invalid settings raise `ValueError`; results and exceptions are unchanged. |
 
 Needs `tar` where Ansible runs and a writable `/tmp` in the runtime container. Tunables: `rt_isvcs`, `rt_max_isvcs`, `rt_sdk_source`, `rt_probe_delay_s`, `rt_exec_timeout`.
+
+## LLMInferenceService checks
+
+What the built-in LLMInferenceServiceConfig presets and the llmisvc controller hand to vLLM. Needs the llmisvc install; PRs that touch the llmisvc controller, API or presets get the suite automatically. Each scenario creates a small LLMInferenceService whose `main` container runs the **installed preset's real launch script** in a UBI Python image, with a stub `vllm` mounted first on `PATH`. The stub answers the script's version probe, then prints the arguments `vllm serve` receives and stays up. `storageInitializer` is disabled, so nothing is downloaded and no GPU or vLLM image is needed (about 64Mi per pod).
+
+| Check id | Service | Passes when |
+|----------|---------|-------------|
+| `rust-frontend-launch-args` | `VLLM_USE_RUST_FRONTEND=1`, TLS on | `vllm serve` gets neither `--root-path` nor `--enable-ssl-refresh` (the Rust frontend exits on both), and still gets `--ssl-certfile` |
+| `python-frontend-launch-args` | variable unset, and `VLLM_USE_RUST_FRONTEND=0`; TLS on | `vllm serve` gets `--root-path /<namespace>/<name>`, `--enable-ssl-refresh` and `--ssl-certfile` |
+| `rust-frontend-tracing-args` | `spec.tracing: {}`, Rust frontend and Python frontend | both main containers get the `OTEL_*` env vars; the Rust one has no `--otlp-traces-endpoint` or `--collect-detailed-traces` in its args, the Python one has both |
+
+Every check also records two prechecks: the llmisvc controller runs the PR build, and the installed `kserve-config-llm-template` has the launch script of the tree under test (`preset-compare.txt`, with a diff when it does not). The second one catches a cluster where the install left older presets in place: the other results would then describe those.
+
+The launch-args checks need LLMInferenceService TLS on, because `--enable-ssl-refresh` is only rendered with it. Upstream installs leave it off, so the check sets `enableLLMInferenceServiceTLS: true` in the `ingress` settings of `inferenceservice-config` and restores the saved settings byte for byte afterwards (`tls-setting.txt`, `ingress-before.json`). The setting is global: every LLMInferenceService in the cluster is re-rendered when it changes and again when it is restored. `-e ls_enable_tls=false` leaves it alone; the TLS results then FAIL as blocked. The tokenizer Deployment is not covered: it only exists with a router scheduler that runs one.
+
+Each scenario directory holds `input-llmisvc.yaml`, `deployment.json` (the rendered workload), `main.log` (`main-previous.log` after a restart), `launch.txt` (what `vllm serve` received, the main container's args and `OTEL_*` env, the launch script's `[rust-frontend]` messages), `llmisvc-status.txt`, `pod-state.txt`, and the controller evidence of the other suites.
+
+Tunables: `ls_timeout`, `ls_cleanup`, `ls_enable_tls`, `ls_image`, `ls_resources`, `ls_stub_vllm_version`, `ls_stub_script`, `ls_model_uri`, `ls_model_name`.
 
 ## Model cache checks
 
@@ -702,16 +729,17 @@ ansible-playbook deploy-pr.yml \
 # Deploy with multiple models, skip security scan
 ansible-playbook deploy-pr.yml \
   -e pr_url=https://github.com/kserve/kserve/pull/1234 \
-  -e 'models_to_deploy=["sklearn-iris","xgboost-iris"]' \
+  -e '{"models_to_deploy": ["sklearn-iris","xgboost-iris"]}' \
   -e skip_security_scan=true
 
 # Disable auto-detection and manually control what gets built
 ansible-playbook deploy-pr.yml \
   -e pr_url=https://github.com/kserve/kserve/pull/1234 \
   -e auto_detect_components=false \
-  -e 'images_to_build=["controller","agent"]' \
-  -e 'kserve_install_types=["kserve"]'
+  -e '{"images_to_build": ["controller","agent"], "kserve_install_types": ["kserve"]}'
 ```
+
+Lists must be passed in the JSON form shown above. `-e models_to_deploy=[...]` gives the string `"[...]"`, not a list; the playbook stops right away with the form to use. An empty list is `-e '{"models_to_deploy": []}'`.
 
 ### Cleanup a PR deployment
 

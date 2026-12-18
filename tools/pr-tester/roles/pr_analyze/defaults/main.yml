@@ -62,6 +62,9 @@ _component_config:
     install_types: ["llmisvc"]
     images: ["llmisvc-controller", "storage-initializer"]
     models: ["llmisvc-opt-125m"]
+    # Check suites turned on for the component (run_<suite>_tests=true);
+    # -e run_<suite>_tests=false still turns one off.
+    suites: ["llmisvc"]
 
   localmodel:
     install_types: ["kserve", "localmodel"]

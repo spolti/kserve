@@ -1,0 +1,101 @@
+---
+# Behavior: the vLLM Rust frontend (VLLM_USE_RUST_FRONTEND set to a non-zero
+# integer) exits at startup on arguments it does not implement instead of
+# ignoring them. A service that selects it must therefore be launched without
+# --root-path and --enable-ssl-refresh, while keeping TLS serving itself
+# (--ssl-certfile/--ssl-keyfile). Run with LLMInferenceService TLS on, so the
+# TLS-only arguments are rendered (tls_on.yml).
+
+- name: Rust frontend launch args | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Rust frontend launch args
+    chk_controller: llmisvc-controller-manager
+
+- name: Rust frontend launch args | preset precheck
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/precheck_preset.yml"
+
+- name: Rust frontend launch args | run with TLS on
+  block:
+    - name: Rust frontend launch args | turn TLS on
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/tls_on.yml"
+
+    - name: Rust frontend launch args [rust-frontend] | launch
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/launch_scenario.yml"
+      vars:
+        ls_sc:
+          id: rust-frontend
+          name: ls-rust-args
+          env: [{name: VLLM_USE_RUST_FRONTEND, value: "1"}]
+  always:
+    - name: Rust frontend launch args | restore TLS
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/tls_restore.yml"
+
+- name: Rust frontend launch args | record results
+  vars:
+    _j: "{{ _ls.judge }}"
+    _launched: "{{ _ls.outcome == 'launched' }}"
+    _blocked: "{{ 'blocked: vllm serve was not launched (see ' ~ _ls.reason_evidence ~ ')' }}"
+    _file: rust-frontend/launch.txt
+    _tls: "{{ _ls_tls.enabled | default(false) | bool and _j.tls_rendered | default(false) }}"
+    _tls_blocked: >-
+      {{ 'blocked: TLS is off (-e ls_enable_tls=false), so the TLS arguments are never rendered (see tls-setting.txt)'
+         if not _ls_tls.enabled | default(false) | bool
+         else 'blocked: the rendered launch script has no TLS arguments although TLS was on (see rust-frontend/launch.txt)' }}
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the LLMInferenceService',
+            'result': 'PASS' if _ls.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _ls.panics | length == 0 else _ls.panics[0],
+            'evidence': 'rust-frontend/controller-panics-this-scenario-summary.txt'},
+           {'check': 'the launch script reaches vllm serve with VLLM_USE_RUST_FRONTEND=1',
+            'result': 'PASS' if _launched | bool else 'FAIL',
+            'detail': ('vllm serve ' ~ (_j.serve_args | default([]) | join(' '))) if _launched | bool else _ls.reason,
+            'evidence': _file if _launched | bool else _ls.reason_evidence},
+           {'check': 'vllm serve receives no --root-path',
+            'result': 'PASS' if _launched | bool and not _j.root_path | default(true) else 'FAIL',
+            'detail': ('--root-path absent' if not _j.root_path else '--root-path passed: the Rust frontend exits on it')
+                      if _launched | bool else _blocked,
+            'evidence': _file},
+           {'check': 'vllm serve receives no --enable-ssl-refresh (TLS on)',
+            'result': 'PASS' if _launched | bool and _tls | bool and not _j.ssl_refresh | default(true) else 'FAIL',
+            'detail': _blocked if not _launched | bool
+                      else _tls_blocked if not _tls | bool
+                      else '--enable-ssl-refresh absent' if not _j.ssl_refresh
+                      else '--enable-ssl-refresh passed: the Rust frontend exits on it',
+            'evidence': _file if _launched | bool else _ls.reason_evidence},
+           {'check': 'TLS serving is kept: vllm serve receives --ssl-certfile',
+            'result': 'PASS' if _launched | bool and _tls | bool and _j.ssl_certfile | default(false) else 'FAIL',
+            'detail': _blocked if not _launched | bool
+                      else _tls_blocked if not _tls | bool
+                      else '--ssl-certfile passed' if _j.ssl_certfile
+                      else '--ssl-certfile missing: the server would not serve TLS',
+            'evidence': _file if _launched | bool else _ls.reason_evidence}
+         ] }}
+
+- name: Rust frontend launch args | results that depend on the installed preset
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/preset_dependent.yml"
+  vars:
+    ls_dep_pattern: "^(vllm serve receives|TLS serving is kept)"
+
+- name: Rust frontend launch args | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    cp_cleanup: "{{ ls_cleanup }}"
+    chk_objects: [llminferenceservice/ls-rust-args, configmap/ls-stub-vllm]
+    chk_intro: >-
+      The vLLM Rust frontend, selected with VLLM_USE_RUST_FRONTEND set to a
+      non-zero integer, exits at startup on arguments it does not implement.
+      An LLMInferenceService that selects it must be launched without
+      --root-path and --enable-ssl-refresh, and still serve TLS. The service
+      runs the installed preset's real launch script; a stub `vllm` first on
+      PATH prints what `vllm serve` receives (launch.txt), so no model or GPU
+      is needed. LLMInferenceService TLS is on for the check (tls-setting.txt);
+      preset-compare.txt shows the installed preset is the tree's.
+    chk_scenarios:
+      - id: rust-frontend
+        title: VLLM_USE_RUST_FRONTEND=1, TLS on
+        shape: "`main` env VLLM_USE_RUST_FRONTEND=1, stub vllm"
+        expect: "vllm serve without --root-path and --enable-ssl-refresh, with --ssl-certfile"
+        files: [launch.txt, pod-state.txt, llmisvc-status.txt]

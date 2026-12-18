@@ -26,7 +26,7 @@
                       else (_ev_run.unattributed | length | string) ~ ' distinct; first: ' ~ _ev_run.unattributed[0],
             'evidence': 'controller-panics-unattributed-summary.txt'},
            {'check': 'run: controller pod did not restart during the check',
-            'result': 'PASS' if _ev_run.restarts == 'same' else 'FAIL',
+            'result': 'PASS' if _ev_run.restarts is match('same') else 'FAIL',
             'detail': _ev_run.restarts,
             'evidence': 'controller-restarts-end.txt'}
          ] }}

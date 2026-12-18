@@ -96,7 +96,11 @@ Deploy options:
                       evidence and summary.md under <sandbox>/evidence/agent
   --runtime-tests     Run every Python SDK check inside already deployed InferenceServices
                       (any Python runtime); evidence under <sandbox>/evidence/runtime
+  --llmisvc-tests     Run every LLMInferenceService check (vLLM launch arguments, tracing);
+                      LLMISvc PRs get it automatically; evidence under <sandbox>/evidence/llmisvc
   --models LIST       Comma-separated models: sklearn-iris,xgboost-iris,lightgbm-iris,sklearn-canary,sklearn-mms,llmisvc-opt-125m
+                      ("none" deploys no model)
+  --no-models         Deploy no model (same as --models none); check suites still run
                       (sklearn-mms: multi-model ISVC whose TrainedModels load through the agent puller;
                        override them with -e '{"mms_trained_models": [...]}' when calling ansible-playbook)
 
@@ -173,13 +177,20 @@ cmd_deploy() {
                 extra_args+=(-e "run_agent_tests=true"); shift ;;
             --runtime-tests)
                 extra_args+=(-e "run_runtime_tests=true"); shift ;;
+            --llmisvc-tests)
+                extra_args+=(-e "run_llmisvc_tests=true"); shift ;;
             --no-live)
                 extra_args+=(-e "live_output=false"); shift ;;
             --models)
+                [[ $# -ge 2 ]] || { echo "--models needs a value (a comma-separated list, or none)"; usage 1; }
                 local models_json
-                models_json=$(echo "$2" | python3 -c "import sys,json; print(json.dumps(sys.stdin.read().strip().split(',')))")
-                extra_args+=(-e "models_to_deploy=${models_json}")
+                # Empty entries are dropped; "" or "none" deploys no model.
+                models_json=$(printf '%s' "$2" | python3 -c "import sys,json; v=sys.stdin.read().strip(); print(json.dumps([] if v.lower() == 'none' else [m.strip() for m in v.split(',') if m.strip()]))")
+                # JSON form: -e models_to_deploy=[...] would arrive as a string.
+                extra_args+=(-e "{\"models_to_deploy\": ${models_json}}")
                 shift 2 ;;
+            --no-models)
+                extra_args+=(-e '{"models_to_deploy": []}'); shift ;;
             *)
                 echo "Unknown option: $1"; usage 1 ;;
         esac

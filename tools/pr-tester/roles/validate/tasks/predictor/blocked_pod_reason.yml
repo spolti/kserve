@@ -1,0 +1,159 @@
+---
+# Behavior: in RawDeployment mode, when the predictor pod cannot run, the
+# InferenceService status says why. PredictorReady and Ready are False with
+# the pod's own reason and message: scheduler (Unschedulable) or kubelet
+# (ErrImagePull, ImagePullBackOff, CrashLoopBackOff, InvalidImageName), not
+# only the Deployment's MinimumReplicasUnavailable. Messages reach the status
+# unchanged, '%' included. Once the pod is fixed, the failure goes away and
+# the InferenceService becomes Ready.
+
+- name: Blocked pod reason | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Blocked pod reason
+
+- name: Blocked pod reason | initialize
+  ansible.builtin.set_fact:
+    _pr_seen: {}
+
+- name: Blocked pod reason | run the failure scenarios
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/pod_reason_scenario.yml"
+  loop:
+    - id: image-pull-failure
+      isvc: cp-pod-image-pull
+      containers: "{{ [_cp_http | combine({'name': 'kserve-container', 'image': cp_pod_reason_missing_image})] }}"
+      reasons: [ErrImagePull, ImagePullBackOff]
+      token: "{{ cp_pod_reason_missing_image.split('/') | first }}"
+      token_desc: names the registry of the image
+    - id: unschedulable
+      isvc: cp-pod-unschedulable
+      containers: >-
+        {{ [_cp_http | combine({'name': 'kserve-container',
+                                'resources': {'requests': {'cpu': cp_pod_reason_unschedulable_cpu},
+                                              'limits': {'cpu': cp_pod_reason_unschedulable_cpu}}}, recursive=true)] }}
+      reasons: [Unschedulable]
+      token: Insufficient cpu
+      token_desc: is the scheduler's (Insufficient cpu)
+    - id: crash-loop
+      isvc: cp-pod-crash-loop
+      containers: "{{ [_cp_sleep | combine({'name': 'kserve-container', 'command': ['sh', '-c', 'exit 1']})] }}"
+      reasons: [CrashLoopBackOff]
+      token: kserve-container
+      token_desc: names the crashing container
+    - id: invalid-image-name
+      isvc: cp-pod-invalid-image
+      containers: "{{ [_cp_http | combine({'name': 'kserve-container', 'image': cp_pod_reason_invalid_image})] }}"
+      reasons: [InvalidImageName]
+      token: "{{ cp_pod_reason_invalid_image }}"
+      token_desc: keeps the image name verbatim ('%' not mangled)
+  loop_control:
+    loop_var: pr
+    label: "{{ pr.id }}"
+
+# The image-pull InferenceService gets a working image: the pod failure must
+# leave the status and the InferenceService must become Ready.
+- name: Blocked pod reason [recovers] | fix the image
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - patch
+      - inferenceservice
+      - cp-pod-image-pull
+      - -n
+      - "{{ test_namespace }}"
+      - --type=json
+      - -p
+      - "{{ [{'op': 'replace', 'path': '/spec/predictor/containers/0/image', 'value': cp_image}] | to_json }}"
+  register: _pr_patch
+  changed_when: _pr_patch.rc == 0
+  failed_when: false
+  when: _pr_seen['image-pull-failure'].created
+
+- name: Blocked pod reason [recovers] | wait for Ready
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/pod_reason_wait.yml"
+  vars:
+    wr: {id: recovers, isvc: cp-pod-image-pull, want_ready: true}
+  when: _pr_seen['image-pull-failure'].created and _pr_patch.rc == 0
+
+- name: Blocked pod reason [recovers] | create the evidence directory
+  ansible.builtin.file:
+    path: "{{ _chk_dir }}/recovers"
+    state: directory
+    mode: "0755"
+
+- name: Blocked pod reason [recovers] | state why it was not tried
+  ansible.builtin.copy:
+    content: |
+      {% if not _pr_seen['image-pull-failure'].created %}
+      Not tried: the image-pull-failure scenario created no Deployment (see image-pull-failure/conditions.txt).
+      {% else %}
+      Not tried: patching the image failed:
+      {{ _pr_patch.stderr | default('') }}
+      {% endif %}
+    dest: "{{ _chk_dir }}/recovers/conditions.txt"
+    mode: "0644"
+  when: not (_pr_seen['image-pull-failure'].created and _pr_patch.rc == 0)
+
+- name: Blocked pod reason [recovers] | record result
+  vars:
+    _tried: "{{ _pr_seen['image-pull-failure'].created and _pr_patch.rc | default(1) == 0 }}"
+    _ok: "{{ _tried | bool and _wr.ready.status | default('') == 'True' and _wr.predictor.status | default('') == 'True' }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'recovers: Ready and PredictorReady True after the image is fixed',
+            'result': 'PASS' if _ok | bool else 'FAIL',
+            'detail': ('Ready ' ~ _wr.ready.status | default('absent') ~ ' ' ~ _wr.ready.reason | default('')
+                       ~ ('' if _ok | bool else ': ' ~ _wr.ready.message | default(''))
+                       ~ '; PredictorReady ' ~ _wr.predictor.status | default('absent') ~ ' ' ~ _wr.predictor.reason | default('')
+                       ~ ('' if _ok | bool else ': ' ~ _wr.predictor.message | default('') ~ '; pod ' ~ _wr.pod ~ '; ' ~ _wr.waited))
+                      if _tried | bool
+                      else ('blocked: image-pull-failure created no Deployment (see image-pull-failure/conditions.txt)'
+                            if not _pr_seen['image-pull-failure'].created
+                            else 'patching the image failed: ' ~ (_pr_patch.stderr | default('') | regex_replace('\s+', ' '))),
+            'evidence': 'recovers/conditions.txt'}
+         ] }}
+
+- name: Blocked pod reason | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects:
+      - inferenceservice/cp-pod-image-pull
+      - inferenceservice/cp-pod-unschedulable
+      - inferenceservice/cp-pod-crash-loop
+      - inferenceservice/cp-pod-invalid-image
+    chk_intro: >-
+      In RawDeployment mode, when the predictor pod cannot run, PredictorReady
+      and Ready must be False with the pod's own reason and message (from the
+      scheduler or the kubelet), not only the Deployment's
+      MinimumReplicasUnavailable. Messages must reach the status unchanged.
+      Each scenario waits up to {{ cp_pod_reason_timeout }}s for PredictorReady
+      to report the failure; `conditions.txt` shows the conditions and what
+      each pod reports after the wait. When PredictorReady does not report it,
+      the message and Ready results are blocked on that.
+    chk_scenarios:
+      - id: image-pull-failure
+        title: Image from a registry that does not resolve
+        shape: "`kserve-container` image `{{ cp_pod_reason_missing_image }}`"
+        expect: "PredictorReady and Ready False, reason ErrImagePull or ImagePullBackOff, message names the registry"
+        files: [conditions.txt, isvc-status.txt]
+      - id: unschedulable
+        title: CPU request no node has
+        shape: "`kserve-container` requests `cpu: {{ cp_pod_reason_unschedulable_cpu }}`"
+        expect: "PredictorReady and Ready False, reason Unschedulable, the scheduler's Insufficient cpu message"
+        files: [conditions.txt, isvc-status.txt]
+      - id: crash-loop
+        title: Container that exits at once
+        shape: "`kserve-container` runs `sh -c 'exit 1'`"
+        expect: "PredictorReady and Ready False, reason CrashLoopBackOff, message names kserve-container"
+        files: [conditions.txt, isvc-status.txt]
+      - id: invalid-image-name
+        title: Image name the runtime cannot parse, with a '%'
+        shape: "`kserve-container` image `{{ cp_pod_reason_invalid_image }}`"
+        expect: "PredictorReady and Ready False, reason InvalidImageName, message contains `{{ cp_pod_reason_invalid_image }}` verbatim"
+        files: [conditions.txt, isvc-status.txt]
+      - id: recovers
+        title: image-pull-failure patched to a working image
+        shape: "`kserve-container` image changed to `{{ cp_image }}`"
+        expect: "Ready and PredictorReady True; no pod failure left on the status"
+        files: [conditions.txt]

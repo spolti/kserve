@@ -1,0 +1,61 @@
+---
+# Turns LLMInferenceService TLS on (enableLLMInferenceServiceTLS in the ingress
+# settings of inferenceservice-config) so the presets render their TLS-only
+# launch arguments; tls_restore.yml puts the saved settings back byte for
+# byte. The llmisvc controller reads the setting at every reconcile, so
+# services created after this see it. Does nothing when -e ls_enable_tls=false
+# or TLS is already on.
+#
+# Writes ingress-before.json and tls-setting.txt into the check directory.
+# Sets _ls_tls: {was_on, changed, enabled}
+
+- name: "{{ _chk_label }} | turn LLMInferenceService TLS on"
+  ansible.builtin.shell: |
+    set -e
+    d={{ _chk_dir | quote }}
+    kubectl get configmap inferenceservice-config -n {{ kserve_namespace | quote }} \
+      -o jsonpath='{.data.ingress}' > "$d/ingress-before.json"
+    was=$(python3 -I -c 'import json,sys; print(str(bool(json.load(open(sys.argv[1])).get("enableLLMInferenceServiceTLS"))).lower())' "$d/ingress-before.json")
+    changed=false
+    if [ "$was" = false ] && [ {{ ls_enable_tls | bool | string | lower | quote }} = true ]; then
+      python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["enableLLMInferenceServiceTLS"]=True; print(json.dumps({"data": {"ingress": json.dumps(d, indent=2)}}))' \
+        "$d/ingress-before.json" > "$d/ingress-tls-on-patch.json"
+      kubectl patch configmap inferenceservice-config -n {{ kserve_namespace | quote }} --type=merge \
+        --patch-file "$d/ingress-tls-on-patch.json" >&2
+      changed=true
+    fi
+    echo "{\"was_on\": $was, \"changed\": $changed}"
+  register: _ls_tls_on
+  changed_when: (_ls_tls_on.stdout | default('{}', true) | from_json).changed | default(false)
+
+- name: "{{ _chk_label }} | keep the TLS setting"
+  vars:
+    _r: "{{ _ls_tls_on.stdout | from_json }}"
+  ansible.builtin.set_fact:
+    _ls_tls:
+      was_on: "{{ _r.was_on }}"
+      changed: "{{ _r.changed }}"
+      # Not "on": YAML 1.1 reads an unquoted on as the boolean true.
+      enabled: "{{ _r.was_on or _r.changed }}"
+
+# The controller reads the ConfigMap through its informer cache.
+- name: "{{ _chk_label }} | give the controller's cache time to see the setting"
+  ansible.builtin.pause:
+    seconds: 5
+  when: _ls_tls.changed | bool
+
+- name: "{{ _chk_label }} | record the TLS setting"
+  ansible.builtin.copy:
+    content: |
+      enableLLMInferenceServiceTLS before the check: {{ _ls_tls.was_on | bool | lower }}
+      {% if _ls_tls.changed | bool %}
+      Set to true for this check and restored afterwards from ingress-before.json
+      (-e ls_enable_tls=false leaves it alone). Every LLMInferenceService in the
+      cluster was re-rendered when it changed.
+      {% elif not _ls_tls.enabled | bool %}
+      Left off (-e ls_enable_tls=false): the TLS-only arguments are not rendered.
+      {% else %}
+      Already on; left unchanged.
+      {% endif %}
+    dest: "{{ _chk_dir }}/tls-setting.txt"
+    mode: "0644"
