@@ -1,0 +1,20 @@
+---
+# Restores the ingress settings saved by tls_on.yml (ingress-before.json),
+# byte for byte, and notes the outcome in tls-setting.txt.
+
+- name: "{{ _chk_label }} | restore the LLMInferenceService TLS setting"
+  ansible.builtin.shell: |
+    d={{ _chk_dir | quote }}
+    python3 -I -c 'import json,sys; print(json.dumps({"data": {"ingress": open(sys.argv[1]).read()}}))' \
+      "$d/ingress-before.json" > "$d/ingress-restore-patch.json" \
+    && kubectl patch configmap inferenceservice-config -n {{ kserve_namespace | quote }} --type=merge \
+         --patch-file "$d/ingress-restore-patch.json" > /dev/null 2> "$d/ingress-restore-stderr.txt"
+    rc=$?
+    if [ $rc -eq 0 ]; then echo "Restored: ok" >> "$d/tls-setting.txt"
+    else echo "Restored: FAILED, see ingress-restore-stderr.txt" >> "$d/tls-setting.txt"; fi
+    exit $rc
+  changed_when: true
+  failed_when: false
+  when:
+    - _ls_tls is defined
+    - _ls_tls.changed | bool

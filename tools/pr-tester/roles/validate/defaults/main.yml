@@ -218,6 +218,69 @@ rt_sdk_source: tree     # tree: copy python/kserve/kserve from the tree under te
 rt_probe_delay_s: 0.15  # duration of the probe's slow predict (default threshold is 100 ms)
 rt_exec_timeout: 120
 
+# ---------------------------------------------------------------------------
+# LLMInferenceService suite: -e run_llmisvc_tests=true (pr-test.sh --llmisvc-tests).
+# What the built-in LLMInferenceServiceConfig presets and the llmisvc
+# controller hand to vLLM. Each scenario runs the real launch script of the
+# installed preset with a stub `vllm` that prints the arguments it receives,
+# so no model is downloaded and no GPU or large image is needed.
+# ---------------------------------------------------------------------------
+run_llmisvc_tests: false
+llmisvc_checks_only: ""
+llmisvc_checks:
+  - id: rust-frontend-launch-args
+    title: vLLM forced onto the Rust frontend is launched without --root-path or --enable-ssl-refresh
+    tasks: llmisvc/rust_frontend_launch_args.yml
+    needs_install: [llmisvc]
+    enabled: true
+  - id: python-frontend-launch-args
+    title: vLLM on the Python frontend is launched with --root-path and --enable-ssl-refresh
+    tasks: llmisvc/python_frontend_launch_args.yml
+    needs_install: [llmisvc]
+    enabled: true
+  - id: rust-frontend-tracing-args
+    title: Tracing on a Rust-frontend server sets the OTEL env vars but passes no tracing arguments
+    tasks: llmisvc/rust_frontend_tracing_args.yml
+    needs_install: [llmisvc]
+    enabled: true
+
+# Seconds to wait for the workload pod to launch the stub vllm.
+ls_timeout: 240
+# Delete the LLMInferenceServices and the stub ConfigMap after each check.
+ls_cleanup: true
+# Turn LLMInferenceService TLS on (enableLLMInferenceServiceTLS in the
+# inferenceservice-config ingress settings) while the launch-args checks run,
+# so the TLS-only arguments are rendered; the previous value is restored.
+# Every LLMInferenceService in the cluster is re-rendered twice when it changes.
+ls_enable_tls: true
+# Image for the workload's main container: needs bash and python3.
+ls_image: "registry.access.redhat.com/ubi9/python-312:latest"
+ls_resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {cpu: 500m, memory: 256Mi}
+# Version the stub reports to `vllm --version`; the launch scripts gate
+# optional arguments on it.
+ls_stub_vllm_version: "0.20.0"
+# Never downloaded: storageInitializer is disabled for the stub services.
+ls_model_uri: "hf://facebook/opt-125m"
+ls_model_name: "facebook/opt-125m"
+# The stub, mounted first on PATH: answers the launch script's probes, then
+# prints the arguments `vllm serve` receives as one JSON line and stays up.
+ls_stub_script: |
+  #!/usr/bin/env python3
+  import json, sys, time
+  args = sys.argv[1:]
+  if args[:1] == ["--version"]:
+      print("{{ ls_stub_vllm_version }}")
+  elif args[:1] == ["serve"] and any(a.startswith("--help") for a in args):
+      print("--ssl-ciphers")
+  elif args[:1] == ["serve"]:
+      print("STUB-VLLM-SERVE-ARGS " + json.dumps(args[1:]), flush=True)
+      while True:
+          time.sleep(3600)
+  else:
+      print("stub vllm: unexpected call " + json.dumps(args), file=sys.stderr)
+
 # --- logger checks, continued ---
 # Body of the predictor's 422; the response event must carry it.
 lg_reject_message: rejected by the test predictor

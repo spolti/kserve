@@ -3,7 +3,8 @@
 # Scans the git diff between the PR branch and its base for suspicious patterns.
 #
 # Tuned to minimise false positives on Go / Python / Kubernetes codebases:
-#   - Base64 check requires at least one +, / or = (pure alpha strings ignored)
+#   - Base64 check (base64_blobs.py) flags only runs that look encoded: all
+#     character classes, no camelCase word structure, high entropy, not in a URL
 #   - Shell-injection backtick check skips Go struct tags
 #   - Crypto-address patterns use word boundaries
 #
@@ -17,6 +18,7 @@
 
 set -euo pipefail
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 REPO_DIR="${1:?Usage: security-scan.sh <repo_dir> <base_branch|diff_file>}"
 BASE_BRANCH="${2:-origin/master}"
 FINDINGS=()
@@ -95,18 +97,11 @@ add_finding() {
 }
 
 # 1. Base64-encoded blobs
-# Requires either: a + char between long alphanumeric runs, or trailing = padding.
-# The / char is NOT used as a base64 indicator because it appears in file paths,
-# Go imports, and URLs, causing massive false positives.
-BASE64_RE='[A-Za-z0-9]{8,}\+[A-Za-z0-9+/]{8,}={0,2}|[A-Za-z0-9+/]{20,}={1,2}'
-if grep -Pn "^\+.*($BASE64_RE)" "$DIFF_FILE" \
-    | grep -v '^\+\+\+' \
-    | grep -Pv '^\d+:\+\+\+ ' \
-    | head -20 | grep -q .; then
-    matches=$(grep -Pn "^\+.*($BASE64_RE)" "$DIFF_FILE" \
-        | grep -v '^\+\+\+' \
-        | grep -Pv '^\d+:\+\+\+ ' \
-        | head -20)
+# A regex cannot tell base64 from code (a+b concatenations, Key=Value text,
+# long identifiers all match one), so base64_blobs.py judges each run of
+# base64 characters: all character classes, no word structure, high entropy.
+matches=$(python3 -I "$SCRIPT_DIR/base64_blobs.py" "$DIFF_FILE" 20)
+if [ -n "$matches" ]; then
     add_finding "BASE64" "Potential base64-encoded blobs found in added lines:\n$matches"
 fi
 

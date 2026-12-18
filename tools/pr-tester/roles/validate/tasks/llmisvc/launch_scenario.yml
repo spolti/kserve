@@ -1,0 +1,171 @@
+---
+# One LLMInferenceService launched through the installed preset's launch
+# script with the stub vllm (templates/llmisvc-stub.yml.j2), judged on what
+# reached `vllm serve` and on the rendered workload Deployment.
+#
+# Expects ls_sc: {id, name, env (list of env entries), tracing (bool)}, and
+# the facts of predictor/frame_begin.yml (_chk_dir, ev_controller_*).
+# Sets _ls:
+#   outcome          launched | crashed | timeout | panic | admission-rejected | setup-error
+#   judge            files/llmisvc_launch.py JSON (deployment, launched, serve_args, ...)
+#   panics           controller panic lines naming the service
+#   reason           why nothing was launched ('' when launched)
+#   reason_evidence  file (relative to the check directory) showing the reason
+#
+# Scenario directory <id>/: input-llmisvc.yaml, admission-stderr.txt,
+# deployment.json, main.log (main-previous.log after a restart), launch.txt,
+# llmisvc-status.txt, pod-state.txt, plus the evidence kit files.
+
+- name: "{{ _chk_label }} [{{ ls_sc.id }}] | initialize"
+  ansible.builtin.set_fact:
+    _ls_dir: "{{ _chk_dir }}/{{ ls_sc.id }}"
+    _ls_adm: {}
+    _ls_wait: {}
+    _ls_read: {}
+    _ls_error: ""
+
+- name: "{{ _chk_label }} [{{ ls_sc.id }}] | start evidence"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: "{{ _chk_label }} [{{ ls_sc.id }}]"
+    ev_dir: "{{ _ls_dir }}"
+
+- name: "{{ _chk_label }} [{{ ls_sc.id }}] | run scenario"
+  vars:
+    _sel: "app.kubernetes.io/name={{ ls_sc.name }},app.kubernetes.io/component=llminferenceservice-workload"
+  block:
+    - name: "{{ _chk_label }} [{{ ls_sc.id }}] | write input manifest"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'llmisvc-stub.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-llmisvc.yaml"
+        mode: "0644"
+
+    - name: "{{ _chk_label }} [{{ ls_sc.id }}] | apply"
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl apply -f input-llmisvc.yaml > apply-output.txt 2> admission-stderr.txt
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _ls_adm
+      changed_when: true
+      failed_when: false
+
+    - name: "{{ _chk_label }} [{{ ls_sc.id }}] | wait for the stub vllm to launch (or a crash, or a controller panic)"
+      ansible.builtin.shell: |
+        ns={{ test_namespace | quote }}
+        pod=$(kubectl get pods -n "$ns" -l {{ _sel | quote }} -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+        if [ -n "$pod" ]; then
+          if kubectl logs -n "$ns" "$pod" -c main 2>/dev/null | grep -q 'STUB-VLLM-SERVE-ARGS '; then
+            echo launched; exit 0
+          fi
+          rc=$(kubectl get pod -n "$ns" "$pod" -o jsonpath='{.status.containerStatuses[?(@.name=="main")].restartCount}' 2>/dev/null)
+          if [ "${rc:-0}" -gt 0 ]; then echo crashed; exit 0; fi
+        fi
+        if kubectl logs -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+             -c {{ ev_controller_container | quote }} --tail=-1 --since-time={{ _ev_since | quote }} 2>/dev/null \
+           | grep -E {{ evidence_panic_regex | quote }} | grep -q {{ ls_sc.name | quote }}; then
+          echo panic; exit 0
+        fi
+        echo waiting
+      register: _ls_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (ls_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: _ls_wait.stdout != 'waiting'
+      # Running out of retries marks the task failed; a timeout is an outcome.
+      ignore_errors: true
+      when: _ls_adm.rc == 0
+
+    - name: "{{ _chk_label }} [{{ ls_sc.id }}] | read the workload and judge the launch"
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        ns={{ test_namespace | quote }}
+        kubectl get llminferenceservice {{ ls_sc.name | quote }} -n "$ns" \
+          -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' \
+          > llmisvc-status.txt 2>&1 || true
+        [ -s llmisvc-status.txt ] || echo "(no status conditions)" > llmisvc-status.txt
+        kubectl get deployment {{ (ls_sc.name ~ '-kserve') | quote }} -n "$ns" -o json > deployment.json 2>/dev/null || : > deployment.json
+        kubectl get pods -n "$ns" -l {{ _sel | quote }} \
+          -o jsonpath='{range .items[*]}{.metadata.name} phase={.status.phase} main={.status.containerStatuses[?(@.name=="main")].state} restarts={.status.containerStatuses[?(@.name=="main")].restartCount}{"\n"}{end}' \
+          > pod-state.txt 2>&1 || true
+        [ -s pod-state.txt ] || echo "no workload pod (selector {{ _sel }})" > pod-state.txt
+        pod=$(kubectl get pods -n "$ns" -l {{ _sel | quote }} -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+        : > main.log
+        if [ -n "$pod" ]; then
+          kubectl logs -n "$ns" "$pod" -c main --tail=-1 > main.log 2>&1 || true
+          if [ {{ (_ls_wait.stdout | default('')) | quote }} = crashed ]; then
+            kubectl logs -n "$ns" "$pod" -c main --previous --tail=-1 > main-previous.log 2>&1 || true
+          fi
+        else
+          echo "No workload pod: the main container never ran (see pod-state.txt)." > main.log
+        fi
+        python3 -I {{ role_path | quote }}/files/llmisvc_launch.py --deployment deployment.json --log main.log > launch.txt
+        head -1 launch.txt
+      register: _ls_read
+      changed_when: false
+      when: _ls_adm.rc == 0
+
+  rescue:
+    - name: "{{ _chk_label }} [{{ ls_sc.id }}] | record setup error"
+      ansible.builtin.set_fact:
+        _ls_error: >-
+          {{ ((ansible_failed_task.name | default('')) ~ ': ' ~ (ansible_failed_result.msg | default(''))
+              ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim | regex_replace('\s+', ' ') | truncate(300) }}
+
+  always:
+    - name: "{{ _chk_label }} [{{ ls_sc.id }}] | collect evidence"
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: "{{ _chk_label }} [{{ ls_sc.id }}]"
+        ev_objects: ["llminferenceservice/{{ ls_sc.name }}"]
+        ev_match: ["{{ ls_sc.name }}"]
+        ev_pods_selector: "app.kubernetes.io/name={{ ls_sc.name }},app.kubernetes.io/component=llminferenceservice-workload"
+
+- name: "{{ _chk_label }} [{{ ls_sc.id }}] | summarize scenario"
+  vars:
+    _admitted: "{{ (_ls_adm.rc | default(1)) == 0 }}"
+    _panics: "{{ _ev.stdout_lines | default([]) }}"
+    _status: "{{ lookup('file', _ls_dir ~ '/llmisvc-status.txt', errors='ignore') | default('', true) | trim }}"
+    _pod_state: "{{ (lookup('file', _ls_dir ~ '/pod-state.txt', errors='ignore') | default('', true)).splitlines() | first | default('') }}"
+    _main_log: "{{ lookup('file', _ls_dir ~ '/' ~ ('main-previous.log' if (_ls_wait.stdout | default('')) == 'crashed' else 'main.log'), errors='ignore') | default('', true) }}"
+    _o: >-
+      {{ 'setup-error' if _ls_error | length > 0
+         else 'admission-rejected' if not _admitted | bool
+         else (_ls_wait.stdout | default('timeout') | replace('waiting', 'timeout')) }}
+    _admission: >-
+      {{ _ls_adm.stderr | default('') | trim
+         | regex_replace('^Error from server \([^)]*\): error when (creating|applying) "[^"]*": ', '')
+         | regex_replace('admission webhook "[^"]*" denied the request: ', '')
+         | regex_replace('\s+', ' ') }}
+    _not_ready: "{{ _status.splitlines() | select('search', '=False') | first | default(_status.splitlines() | first | default('no status')) }}"
+  ansible.builtin.set_fact:
+    _ls:
+      outcome: "{{ _o }}"
+      judge: "{{ (_ls_read.stdout | default('{}', true)) | from_json }}"
+      panics: "{{ _panics }}"
+      reason: >-
+        {{ '' if _o == 'launched'
+           else ('setup error: ' ~ _ls_error) if _o == 'setup-error'
+           else ('rejected at admission: ' ~ _admission) if _o == 'admission-rejected'
+           else ('controller panicked: ' ~ (_panics | first | default('see the controller log'))) if _o == 'panic'
+           else ('the main container exited before launching vllm serve; last log line: '
+                 ~ (_main_log.splitlines() | select | list | last | default('(empty log)'))) if _o == 'crashed'
+           else ('vllm serve not launched within ' ~ ls_timeout ~ 's: ' ~ _pod_state ~ '; ' ~ _not_ready) }}
+      reason_evidence: >-
+        {{ ls_sc.id ~ '/' ~ ('' if _o == 'setup-error'
+           else 'admission-stderr.txt' if _o == 'admission-rejected'
+           else 'controller-panics-this-scenario-summary.txt' if _o == 'panic'
+           else 'main-previous.log' if _o == 'crashed'
+           else 'launch.txt' if _o == 'launched'
+           else 'pod-state.txt') }}
+
+- name: "{{ _chk_label }} [{{ ls_sc.id }}] | state the reason when nothing was launched"
+  ansible.builtin.copy:
+    content: |
+      Not judged: vllm serve was not launched ({{ _ls.outcome }}): {{ _ls.reason }}
+      See {{ _ls.reason_evidence }}.
+    dest: "{{ _ls_dir }}/launch.txt"
+    mode: "0644"
+  when: _ls.outcome in ['setup-error', 'admission-rejected']

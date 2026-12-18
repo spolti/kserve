@@ -76,6 +76,20 @@
              | map('extract', _component_config, 'models')
              | flatten | unique | list }}
 
+    - name: Compute check suites from detected components
+      ansible.builtin.set_fact:
+        _detected_suites: >-
+          {{ _detected_components
+             | map('extract', _component_config)
+             | map(attribute='suites', default=[])
+             | flatten | unique | list }}
+
+    # set_fact ranks below extra vars: -e run_<suite>_tests=false still wins.
+    - name: Turn on the check suites of the detected components
+      ansible.builtin.set_fact:
+        "run_{{ item }}_tests": true
+      loop: "{{ _detected_suites }}"
+
     - name: Display auto-configured pipeline
       ansible.builtin.debug:
         msg: |
@@ -86,4 +100,5 @@
           Install types: {{ kserve_install_types | join(', ') }}
           Images:        {{ images_to_build | join(', ') }}
           Models:        {{ models_to_deploy | join(', ') }}
+          Check suites:  {{ _detected_suites | join(', ') or '(none)' }}
           ========================================

@@ -1,0 +1,25 @@
+---
+# When the preset precheck failed (precheck_preset.yml), the results judging
+# the launch script describe the installed preset, not the tree under test:
+# turn them into FAIL "blocked" results that keep what was observed, so the
+# one root cause is the precheck.
+#
+# Expects ls_dep_pattern: regex matching the check names of those results.
+
+- name: "{{ _chk_label }} | mark results that judge the installed preset"
+  ansible.builtin.set_fact:
+    _ls_marked: >-
+      {{ _ls_marked | default([]) + [
+           item | combine({'result': 'FAIL',
+                           'detail': 'blocked: the installed kserve-config-llm-template is not the tree under test (see preset-compare.txt); observed: ' ~ item.detail})
+           if item.check is search(ls_dep_pattern) else item] }}
+  loop: "{{ _chk_results }}"
+  loop_control:
+    label: "{{ item.check }}"
+  when: not _ls_preset_ok | default(true) | bool
+
+- name: "{{ _chk_label }} | keep the marked results"
+  ansible.builtin.set_fact:
+    _chk_results: "{{ _ls_marked }}"
+    _ls_marked: []
+  when: not _ls_preset_ok | default(true) | bool
