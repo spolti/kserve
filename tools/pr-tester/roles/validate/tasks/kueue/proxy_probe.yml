@@ -1,0 +1,42 @@
+---
+# Probes a kserve-kueue manager through the API server service proxy (plain
+# HTTP): /readyz and /healthz on 8081, /metrics on 8080; and whether the
+# leader election Lease exists.
+#
+# Expects kp: {id (scenario directory), service}.
+# Writes <id>/readyz.txt, healthz.txt, metrics.txt, lease.txt.
+# Sets _kq_proxy: {readyz.rc, readyz.body, healthz.rc, healthz.body,
+#                  metrics.rc, metrics.body, metrics.go, lease}; rc '0' means
+# the request succeeded, go is the number of go_goroutines lines.
+
+- name: "{{ _chk_label }} [{{ kp.id }}] | probe /readyz, /healthz and plain-HTTP /metrics through the API server"
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ kp.id) | quote }}
+    ns={{ test_namespace | quote }}
+    for pp in 8081/readyz 8081/healthz 8080/metrics; do
+      port=${pp%/*}; path=${pp#*/}
+      url="/api/v1/namespaces/$ns/services/http:{{ kp.service }}:$port/proxy/$path"
+      if out=$(kubectl get --raw "$url" 2>&1); then rc=0; else rc=$?; fi
+      gor=$(printf '%s\n' "$out" | grep -c '^go_goroutines ')
+      { echo "GET $url (API server service proxy)"; echo "exit code: $rc"; echo "go_goroutines lines: $gor"; echo
+        printf '%s\n' "$out" | head -80; } > "$d/$path.txt"
+    done
+    if kubectl get lease kserve-kueue-manager-leader-lock -n "$ns" -o yaml > "$d/lease.txt" 2>&1; then lease=present; else lease=absent; fi
+    # Bodies carry spaces and quotes: read them from the files.
+    python3 -I -c '
+    import json, sys
+    d, out = sys.argv[1], {"lease": sys.argv[2]}
+    for path in ("readyz", "healthz", "metrics"):
+        lines = open(d + "/" + path + ".txt", errors="replace").read().split("\n")
+        out[path + ".rc"] = lines[1].split(": ", 1)[1].strip()
+        out[path + ".go"] = lines[2].split(": ", 1)[1].strip()
+        out[path + ".body"] = " ".join(lines[4:]).strip()[:120]
+    print(json.dumps(out))
+    ' "$d" "$lease"
+  register: _kq_proxy_out
+  changed_when: false
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ kp.id }}] | keep the probe results"
+  ansible.builtin.set_fact:
+    _kq_proxy: "{{ _kq_proxy_out.stdout | default('{}', true) | from_json }}"

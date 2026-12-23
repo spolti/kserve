@@ -1,0 +1,59 @@
+---
+# Reads the scheduler Deployment, the LLMInferenceService and its events, and
+# judges them with files/llmisvc_scheduler_judge.py.
+#
+# Expects sr: {dir (relative to _chk_dir), name (LLMInferenceService)}.
+# Writes into <dir>/: scheduler-deployment.json, llmisvc.json, events.json,
+# scheduler.txt (the judge's view: command line, config, conditions, events).
+# Sets _sj (the judge JSON, see the script).
+
+- name: "{{ _chk_label }} [{{ sr.dir }}] | read and judge the scheduler"
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ sr.dir) | quote }}
+    ns={{ test_namespace | quote }}
+    mkdir -p "$d"
+    kubectl get deployment {{ (sr.name ~ '-kserve-router-scheduler') | quote }} -n "$ns" -o json \
+      > "$d/scheduler-deployment.json" 2>/dev/null || : > "$d/scheduler-deployment.json"
+    kubectl get llminferenceservice {{ sr.name | quote }} -n "$ns" -o json \
+      > "$d/llmisvc.json" 2>/dev/null || : > "$d/llmisvc.json"
+    kubectl get events -n "$ns" \
+      --field-selector {{ ('involvedObject.kind=LLMInferenceService,involvedObject.name=' ~ sr.name) | quote }} -o json \
+      > "$d/events.json" 2>/dev/null || : > "$d/events.json"
+    python3 -I {{ role_path | quote }}/files/llmisvc_scheduler_judge.py \
+      --deployment "$d/scheduler-deployment.json" --llmisvc "$d/llmisvc.json" --events "$d/events.json"
+  register: _sj_read
+  changed_when: false
+
+- name: "{{ _chk_label }} [{{ sr.dir }}] | keep the judgement"
+  ansible.builtin.set_fact:
+    _sj: "{{ _sj_read.stdout | from_json }}"
+
+- name: "{{ _chk_label }} [{{ sr.dir }}] | write scheduler.txt"
+  ansible.builtin.copy:
+    content: |
+      Scheduler Deployment {{ sr.name }}-kserve-router-scheduler: {{ 'present' if _sj.deployment else 'absent' }}
+      {% if _sj.deployment %}
+
+      main command:
+      {% for a in _sj.command %}
+        {{ a | truncate(200) }}
+      {% endfor %}
+      main args: {{ _sj.args | to_json | truncate(400) }}
+      main env names: {{ _sj.env | join(', ') or 'none' }}
+      --secure-serving=true: {{ _sj.secure_serving | lower }}
+      --model-server-metrics-* left: {{ _sj.metrics_flags | join(' ') or 'none' }}
+      --config-file: {{ _sj.config_file if _sj.config_file is not none else 'absent' }}
+      --config-text: {{ 'present' if _sj.config_text else 'absent' }}{% if _sj.config_text %}, metrics-data-source scheme: {{ _sj.config_text_scheme or 'not set' }}{% endif %}
+
+      {% endif %}
+
+      LLMInferenceService conditions:
+      {% for c in _sj.conditions %}
+        {{ c }}
+      {% else %}
+        none
+      {% endfor %}
+
+      MetricsSchemeNotApplied events: {{ _sj.events }}{% if _sj.event_message %}, latest: {{ _sj.event_message }}{% endif %}
+    dest: "{{ _chk_dir }}/{{ sr.dir }}/scheduler.txt"
+    mode: "0644"

@@ -20,6 +20,13 @@ Measured on the KServe tree (~10M lines of Go, Python, YAML, shell, Markdown
 and JSON as if all were added): 72 lines flagged, all random strings (example
 ids, base64 test fixtures), against 1452 for the earlier regex; base64 of
 short shell or Python payloads from 20 characters up is caught.
+
+Checksums are not payloads, so two shapes are exempt: a go.sum / go.work.sum
+line that is exactly a module entry ("<module> <version>[/go.mod]
+h1:<base64 SHA-256>"), and Subresource Integrity values (sha256-/sha384-/
+sha512-..., the integrity fields of package-lock.json and yarn.lock). Any
+other line of those files, and the rest of a line around an integrity value,
+is still scanned.
 """
 import math
 import re
@@ -29,6 +36,9 @@ from collections import Counter
 TOKEN = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{20,}={0,2}(?![A-Za-z0-9+/=])")
 URL = re.compile(r"[a-z][a-z0-9+.-]*://\S+")
 WORD = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+")
+GO_SUM_FILE = re.compile(r"(^|/)go(\.work)?\.sum$")
+GO_SUM_LINE = re.compile(r"^\S+ v\S+ h1:[A-Za-z0-9+/]{43}=$")
+SRI = re.compile(r"(?<![A-Za-z0-9])sha(256|384|512)-[A-Za-z0-9+/]+={0,2}")
 MAX_AVG_WORD = 2.6
 MIN_ENTROPY_RATIO = 0.75
 
@@ -55,12 +65,18 @@ def encoded(token):
 def main():
     limit = int(sys.argv[2]) if len(sys.argv) > 2 else 20
     found = 0
+    path = ""
     with open(sys.argv[1], encoding="utf-8", errors="replace") as diff:
         for n, line in enumerate(diff, 1):
-            if not line.startswith("+") or line.startswith("+++ "):
+            if line.startswith("+++ "):
+                path = line[4:].strip().removeprefix("b/")
+                continue
+            if not line.startswith("+"):
                 continue
             text = line.rstrip("\n")
-            if any(encoded(t) for t in TOKEN.findall(URL.sub(" ", text[1:]))):
+            if GO_SUM_FILE.search(path) and GO_SUM_LINE.match(text[1:]):
+                continue
+            if any(encoded(t) for t in TOKEN.findall(SRI.sub(" ", URL.sub(" ", text[1:])))):
                 print(f"{n}:{text}")
                 found += 1
                 if found >= limit:

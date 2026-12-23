@@ -35,6 +35,13 @@ _image_build_map:
     dockerfile: llmisvc-controller.Dockerfile
     context: "."
     image_name: llmisvc-controller
+  # Separate Go module (kserve-kueue/) with its own manager; no Makefile
+  # target, the Dockerfile builds it from the repository root.
+  kserve-kueue-controller:
+    make_target: ""
+    dockerfile: kserve-kueue-controller.Dockerfile
+    context: "."
+    image_name: kserve-kueue-controller
   localmodel-controller:
     make_target: docker-build-localmodel
     dockerfile: localmodel.Dockerfile

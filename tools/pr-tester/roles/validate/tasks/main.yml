@@ -154,6 +154,14 @@
     suite_checks: "{{ llmisvc_checks }}"
   when: run_llmisvc_tests | bool
 
+- name: Run kueue checks
+  ansible.builtin.include_tasks: run_suite.yml
+  vars:
+    suite_name: kueue
+    suite_title: Kueue checks
+    suite_checks: "{{ kueue_checks }}"
+  when: run_kueue_tests | bool
+
 - name: Fail if a check suite failed
   ansible.builtin.fail:
     msg: "Failed check suites: {{ _suites_failed | join('; ') }}"

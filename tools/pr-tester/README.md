@@ -130,7 +130,8 @@ The GitLab path is read-only: it never comments on, approves or pushes to the MR
 | `--agent-tests` | `-e run_agent_tests=true` | `false` | Run every [agent check](#agent-checks) (serverless mode), with evidence |
 | `--runtime-tests` | `-e run_runtime_tests=true` | `false` | Run every [runtime check](#runtime-checks) inside the deployed InferenceServices, with evidence |
 | `--llmisvc-tests` | `-e run_llmisvc_tests=true` | `false` (on for LLMISvc PRs) | Run every [LLMInferenceService check](#llminferenceservice-checks), with evidence |
-| — | `-e <suite>_checks_only=id1,id2` (`predictor`, `model_cache`, `logger`, `agent`, `runtime`, `llmisvc`) | all | Run a subset of a [check suite](#check-suites) |
+| `--kueue-tests` | `-e run_kueue_tests=true` | `false` (on for PRs touching `kserve-kueue/`) | Run the [kserve-kueue manager checks](#kueue-checks), with evidence |
+| — | `-e <suite>_checks_only=id1,id2` (`predictor`, `model_cache`, `logger`, `agent`, `runtime`, `llmisvc`, `kueue`) | all | Run a subset of a [check suite](#check-suites) |
 | — | `-e mc_rwx_storage_class=NAME` | auto | StorageClass for the ReadWriteMany claims of the [shared-PVC cache checks](#shared-pvc-cache-checks). Auto-detection uses `nfs` when it exists (`./pr-test.sh setup-minikube --nfs` creates it), otherwise the minikube hostpath class. On other clusters, set it to an RWX-capable class (NFS, CephFS, ...), or those checks are reported as SKIP. |
 
 ### Examplessecu
@@ -334,6 +335,7 @@ When `auto_detect_components` is `true` (the default), the `pr_analyze` role sca
 | `python/huggingfaceserver` | runtime_huggingface | KServe controller | controller, huggingface-cpu, storage-init | sklearn-iris ISVC |
 | `cmd/agent`, `pkg/agent` | agent | KServe controller | controller, agent, storage-init | sklearn-iris ISVC, sklearn-mms ISVC + TrainedModels |
 | `python/kserve/` (SDK) | python_sdk | KServe controller | controller, storage-init | sklearn-iris ISVC |
+| `kserve-kueue/`, `kserve-kueue-controller.Dockerfile` | kueue | KServe controller | controller, kserve-kueue-controller | none (the [kueue checks](#kueue-checks) deploy the manager) |
 
 PRs touching multiple components (e.g. both core ISVC and LLMISvc code) will install the union of all required infrastructure.
 
@@ -397,6 +399,7 @@ Checks are grouped into suites, and **one flag runs every check of a suite**. A 
 | agent | `--agent-tests` | `run_agent_tests` | `<sandbox>/evidence/agent/summary.md` |
 | runtime | `--runtime-tests` | `run_runtime_tests` | `<sandbox>/evidence/runtime/summary.md` |
 | llmisvc | `--llmisvc-tests` (on automatically for LLMISvc PRs) | `run_llmisvc_tests` | `<sandbox>/evidence/llmisvc/summary.md` |
+| kueue | `--kueue-tests` (on automatically for PRs touching `kserve-kueue/`) | `run_kueue_tests` | `<sandbox>/evidence/kueue/summary.md` |
 
 ```bash
 ./pr-test.sh deploy https://github.com/kserve/kserve/pull/1234 --cluster minikube --predictor-tests
@@ -415,7 +418,7 @@ How a suite runs (`roles/validate/tasks/run_suite.yml`):
 - The console shows the same PASS / FAIL / SKIP list, with the evidence path for each result.
 - Evidence stays after cleanup.
 
-The registries (`predictor_checks`, `model_cache_checks`, `logger_checks`, `agent_checks`, `runtime_checks`, `llmisvc_checks`) are in `roles/validate/defaults/main.yml`.
+The registries (`predictor_checks`, `model_cache_checks`, `logger_checks`, `agent_checks`, `runtime_checks`, `llmisvc_checks`, `kueue_checks`) are in `roles/validate/defaults/main.yml`.
 
 A suite can also be turned on by auto-detection: a component in `roles/pr_analyze/defaults/main.yml` lists it under `suites`, and a PR touching that component runs it. `-e run_<suite>_tests=false` still turns it off.
 
@@ -483,21 +486,36 @@ Needs `tar` where Ansible runs and a writable `/tmp` in the runtime container. T
 
 ## LLMInferenceService checks
 
-What the built-in LLMInferenceServiceConfig presets and the llmisvc controller hand to vLLM. Needs the llmisvc install; PRs that touch the llmisvc controller, API or presets get the suite automatically. Each scenario creates a small LLMInferenceService whose `main` container runs the **installed preset's real launch script** in a UBI Python image, with a stub `vllm` mounted first on `PATH`. The stub answers the script's version probe, then prints the arguments `vllm serve` receives and stays up. `storageInitializer` is disabled, so nothing is downloaded and no GPU or vLLM image is needed (about 64Mi per pod).
+What the built-in LLMInferenceServiceConfig presets and the llmisvc controller hand to vLLM, and how the controller renders the router scheduler. Needs the llmisvc install; PRs that touch the llmisvc controller, API or presets get the suite automatically. Each scenario creates a small LLMInferenceService whose `main` container runs the **installed preset's real launch script** in a UBI Python image, with a stub `vllm` mounted first on `PATH`. The stub answers the script's version probe, then prints the arguments `vllm serve` receives and stays up. `storageInitializer` is disabled, so nothing is downloaded and no GPU or vLLM image is needed (about 64Mi per pod).
 
 | Check id | Service | Passes when |
 |----------|---------|-------------|
 | `rust-frontend-launch-args` | `VLLM_USE_RUST_FRONTEND=1`, TLS on | `vllm serve` gets neither `--root-path` nor `--enable-ssl-refresh` (the Rust frontend exits on both), and still gets `--ssl-certfile` |
 | `python-frontend-launch-args` | variable unset, and `VLLM_USE_RUST_FRONTEND=0`; TLS on | `vllm serve` gets `--root-path /<namespace>/<name>`, `--enable-ssl-refresh` and `--ssl-certfile` |
 | `rust-frontend-tracing-args` | `spec.tracing: {}`, Rust frontend and Python frontend | both main containers get the `OTEL_*` env vars; the Rust one has no `--otlp-traces-endpoint` or `--collect-detailed-traces` in its args, the Python one has both |
+| `scheduler-config-file-tls` | managed scheduler, TLS on: `--config-file <path>`, `--config-file=<path>`; the same plus a user-set `--model-server-metrics-scheme=http`, `-path` or `-https-insecure-skip-verify`; then an env change, then the args removed | the `--config-file` ones reconcile with their args unchanged (no `--config-text` added), `--secure-serving=true` kept, no `--model-server-metrics-scheme` left, one `MetricsSchemeNotApplied` warning that an env-only change does not repeat; the user-set flags fail with `SchedulerReconcileError` naming the flag and no Deployment; with the args removed the default `--config-text` comes back with `scheme: https` on `metrics-data-source` |
 
-Every check also records two prechecks: the llmisvc controller runs the PR build, and the installed `kserve-config-llm-template` has the launch script of the tree under test (`preset-compare.txt`, with a diff when it does not). The second one catches a cluster where the install left older presets in place: the other results would then describe those.
+`scheduler-config-file-tls` judges only the rendered scheduler Deployment, the status and the events (`scheduler.txt` per scenario): the scheduler runs `ls_image` instead of the endpoint picker. Its prechecks are the controller build and the installed `kserve-config-llm-scheduler` adding `--model-server-metrics-scheme=https` with TLS on (`scheduler-preset-check.txt`). Tunables: `ls_scheduler_timeout`, `ls_scheduler_event_wait`, `ls_scheduler_config_path`.
+
+Every other check also records two prechecks: the llmisvc controller runs the PR build, and the installed `kserve-config-llm-template` has the launch script of the tree under test (`preset-compare.txt`, with a diff when it does not). The second one catches a cluster where the install left older presets in place: the other results would then describe those.
 
 The launch-args checks need LLMInferenceService TLS on, because `--enable-ssl-refresh` is only rendered with it. Upstream installs leave it off, so the check sets `enableLLMInferenceServiceTLS: true` in the `ingress` settings of `inferenceservice-config` and restores the saved settings byte for byte afterwards (`tls-setting.txt`, `ingress-before.json`). The setting is global: every LLMInferenceService in the cluster is re-rendered when it changes and again when it is restored. `-e ls_enable_tls=false` leaves it alone; the TLS results then FAIL as blocked. The tokenizer Deployment is not covered: it only exists with a router scheduler that runs one.
 
 Each scenario directory holds `input-llmisvc.yaml`, `deployment.json` (the rendered workload), `main.log` (`main-previous.log` after a restart), `launch.txt` (what `vllm serve` received, the main container's args and `OTEL_*` env, the launch script's `[rust-frontend]` messages), `llmisvc-status.txt`, `pod-state.txt`, and the controller evidence of the other suites.
 
 Tunables: `ls_timeout`, `ls_cleanup`, `ls_enable_tls`, `ls_image`, `ls_resources`, `ls_stub_vllm_version`, `ls_stub_script`, `ls_model_uri`, `ls_model_name`.
+
+## Kueue checks
+
+The kserve-kueue manager: a separate Go module (`kserve-kueue/`) with its own image, built from `kserve-kueue-controller.Dockerfile` (`images_to_build` entry `kserve-kueue-controller`). PRs touching either get the image and the suite automatically. There are no manifests for it yet, so the check deploys the PR-built image itself in the test namespace, one Deployment per scenario, with only the RBAC each option needs (`input-setup.yaml`).
+
+| Check id | Scenarios | Passes when |
+|----------|-----------|-------------|
+| `kueue-manager` | no arguments; `--leader-elect`; `--metrics-secure=false --metrics-addr=:8080`; `--log-format=otel-json`; `--tls-min-version=VersionTLS99` | the defaults become Ready and stay up, answer `/readyz` and `/healthz` on 8081, serve `/metrics` over HTTPS on 8443 only (401 without a token, 403 to the namespace's default ServiceAccount, 200 with Prometheus metrics to one allowed to GET `/metrics`; nothing on plain-HTTP 8080) and take no Lease; `--leader-elect` holds the Lease `kserve-kueue-manager-leader-lock`; the opt-out serves Prometheus `/metrics` over plain HTTP on 8080; the OTel startup line is JSON with `body`, `severity_text` `INFO` and `service.name` `kserve-kueue`; the invalid TLS version stops the manager with `unable to resolve TLS configuration` |
+
+Its precheck is that the image was built in this run (`image-precheck.txt`); without it every other result is blocked. Probes go through the API server service proxy; the HTTPS requests come from a client pod (`kq-client`, running as `kq-metrics-reader`). Each scenario directory holds `input-manager.yaml`, `pod-state.txt`, `manager.log`, `manager-previous.log` (empty unless it restarted), `describe.txt`, `events.txt` and the probe answers. The cluster-scoped RBAC is named `<kq_cluster_prefix>-metrics-{auth,reader}`; everything is deleted unless `-e kq_cleanup=false`.
+
+Tunables: `kq_timeout`, `kq_stable_seconds`, `kq_cleanup`, `kq_client_image`, `kq_resources`, `kq_cluster_prefix`.
 
 ## Model cache checks
 
@@ -564,6 +582,7 @@ Build targets you can add to `images_to_build`:
 | `router` | Inference router |
 | `storage-initializer` | Model storage init container |
 | `llmisvc-controller` | LLM InferenceService controller |
+| `kserve-kueue-controller` | kserve-kueue manager (`kserve-kueue/`, built from `kserve-kueue-controller.Dockerfile`) |
 | `localmodel-controller` | LocalModel controller |
 | `localmodel-agent` | LocalModel node agent |
 | `sklearn` | scikit-learn serving runtime |

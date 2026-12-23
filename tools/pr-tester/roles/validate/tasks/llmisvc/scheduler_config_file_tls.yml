@@ -1,0 +1,274 @@
+---
+# Behavior: with LLMInferenceService TLS on, the scheduler preset adds
+# --model-server-metrics-scheme=https. A scheduler whose config is a file
+# (--config-file <path> or --config-file=<path>) cannot take that scheme into
+# its config, so the controller drops the flag, keeps TLS serving, and warns
+# once with a MetricsSchemeNotApplied event instead of failing the reconcile.
+# The template's args reach the Deployment unchanged (no --config-text added:
+# the router refuses both flags). Metrics flags the user sets on such a
+# scheduler (http scheme, path, insecure skip-verify) still fail with a
+# SchedulerReconcileError naming them. Removing --config-file from the
+# template brings back the default --config-text, where the controller sets
+# scheme https on the metrics-data-source plugin.
+
+- name: Scheduler config file with TLS | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Scheduler config file with TLS
+    chk_controller: llmisvc-controller-manager
+
+# The event and the dropped flag only exist when the installed preset adds the
+# scheme; a stale preset would make those results describe something else.
+- name: Scheduler config file with TLS | precheck the installed scheduler preset
+  ansible.builtin.shell: |
+    d={{ _chk_dir | quote }}
+    kubectl get llminferenceserviceconfig kserve-config-llm-scheduler -n {{ kserve_namespace | quote }} -o json \
+      > "$d/scheduler-preset-installed.json" 2>&1 || true
+    python3 -I -c '
+    import json, sys
+    try:
+        doc = json.load(open(sys.argv[1]))
+    except ValueError:
+        print("could not read the installed kserve-config-llm-scheduler (see scheduler-preset-installed.json)"); sys.exit(0)
+    cs = doc.get("spec", {}).get("router", {}).get("scheduler", {}).get("template", {}).get("containers", [])
+    cmd = next((c.get("command") or [] for c in cs if c.get("name") == "main"), [])
+    hit = [a for a in cmd if "--model-server-metrics-scheme=https" in a]
+    print(("yes: " + hit[0]) if hit else "no: the main command has no --model-server-metrics-scheme=https")
+    ' "$d/scheduler-preset-installed.json" | tee "$d/scheduler-preset-check.txt"
+  register: _sp
+  changed_when: false
+  failed_when: false
+
+- name: Scheduler config file with TLS | record the preset precheck
+  ansible.builtin.set_fact:
+    _sfc_seen: {}
+    _sp_ok: "{{ _sp.stdout is match('yes') }}"
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'precheck: installed kserve-config-llm-scheduler adds --model-server-metrics-scheme=https with TLS on',
+           'result': 'PASS' if _sp.stdout is match('yes') else 'FAIL',
+           'detail': _sp.stdout | default('') | trim or (_sp.stderr | default('') | truncate(200)),
+           'evidence': 'scheduler-preset-check.txt'
+         }] }}
+
+- name: Scheduler config file with TLS | run with TLS on
+  block:
+    - name: Scheduler config file with TLS | turn TLS on
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/tls_on.yml"
+
+    - name: Scheduler config file with TLS | scenarios
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/scheduler_config_file_scenario.yml"
+      loop:
+        - {id: config-file-arg, name: ls-sched-file, kind: accepted,
+           args: ["--config-file", "{{ ls_scheduler_config_path }}"]}
+        - {id: config-file-equals, name: ls-sched-file-eq, kind: accepted,
+           args: ["--config-file={{ ls_scheduler_config_path }}"]}
+        - {id: user-http-scheme, name: ls-sched-http, kind: rejected, flag: --model-server-metrics-scheme,
+           args: ["--config-file", "{{ ls_scheduler_config_path }}", "--model-server-metrics-scheme=http"]}
+        - {id: user-metrics-path, name: ls-sched-path, kind: rejected, flag: --model-server-metrics-path,
+           args: ["--config-file", "{{ ls_scheduler_config_path }}", "--model-server-metrics-path=/custom/metrics"]}
+        - {id: user-skip-verify, name: ls-sched-skip, kind: rejected, flag: --model-server-metrics-https-insecure-skip-verify,
+           args: ["--config-file", "{{ ls_scheduler_config_path }}", "--model-server-metrics-https-insecure-skip-verify=true"]}
+      loop_control:
+        loop_var: sfc
+        label: "{{ sfc.id }}"
+
+    # --- no-repeat-event: a Deployment change that leaves the command line alone ---
+    - name: Scheduler config file with TLS [no-repeat-event] | change only the scheduler env
+      ansible.builtin.command:
+        argv: [kubectl, patch, llminferenceservice, ls-sched-file, -n, "{{ test_namespace }}", --type=json, -p,
+               "{{ [{'op': 'add', 'path': '/spec/router/scheduler/template/containers/0/env',
+                     'value': [{'name': 'KSERVE_PR_TESTER_ROLL', 'value': '1'}]}] | to_json }}"]
+      register: _sfc_env_patch
+      changed_when: _sfc_env_patch.rc == 0
+      failed_when: false
+      when: _sfc_seen['config-file-arg'].created
+
+    - name: Scheduler config file with TLS [no-repeat-event] | wait for the env on the scheduler Deployment
+      ansible.builtin.command: >-
+        kubectl get deployment ls-sched-file-kserve-router-scheduler -n {{ test_namespace }}
+        -o jsonpath='{.spec.template.spec.containers[?(@.name=="main")].env[*].name}'
+      register: _sfc_env_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (ls_scheduler_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: "'KSERVE_PR_TESTER_ROLL' in _sfc_env_wait.stdout"
+      ignore_errors: true
+      when: _sfc_seen['config-file-arg'].created and _sfc_env_patch.rc == 0
+
+    # Leave the recorder time to send an event if the reconcile emitted one.
+    - name: Scheduler config file with TLS [no-repeat-event] | let a repeated event arrive
+      ansible.builtin.pause:
+        seconds: "{{ ls_scheduler_event_wait }}"
+      when: _sfc_seen['config-file-arg'].created and _sfc_env_patch.rc == 0
+
+    - name: Scheduler config file with TLS [no-repeat-event] | read and judge
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/scheduler_read.yml"
+      vars:
+        sr: {dir: no-repeat-event, name: ls-sched-file}
+      when: _sfc_seen['config-file-arg'].created
+
+    - name: Scheduler config file with TLS [no-repeat-event] | keep the judgement
+      ansible.builtin.set_fact:
+        _sfc_roll: "{{ _sj if _sfc_seen['config-file-arg'].created else {} }}"
+
+    # --- config-file-removed: the template drops --config-file ---
+    - name: Scheduler config file with TLS [config-file-removed] | remove the args from the scheduler template
+      ansible.builtin.command:
+        argv: [kubectl, patch, llminferenceservice, ls-sched-file, -n, "{{ test_namespace }}", --type=json, -p,
+               "{{ [{'op': 'remove', 'path': '/spec/router/scheduler/template/containers/0/args'}] | to_json }}"]
+      register: _sfc_rm_patch
+      changed_when: _sfc_rm_patch.rc == 0
+      failed_when: false
+      when: _sfc_seen['config-file-arg'].created
+
+    - name: Scheduler config file with TLS [config-file-removed] | wait for --config-file to leave the scheduler Deployment
+      ansible.builtin.command: >-
+        kubectl get deployment ls-sched-file-kserve-router-scheduler -n {{ test_namespace }}
+        -o jsonpath='{.spec.template.spec.containers[?(@.name=="main")].args}'
+      register: _sfc_rm_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (ls_scheduler_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: "'config-file' not in _sfc_rm_wait.stdout"
+      ignore_errors: true
+      when: _sfc_seen['config-file-arg'].created and _sfc_rm_patch.rc == 0
+
+    - name: Scheduler config file with TLS [config-file-removed] | read and judge
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/scheduler_read.yml"
+      vars:
+        sr: {dir: config-file-removed, name: ls-sched-file}
+      when: _sfc_seen['config-file-arg'].created
+
+    - name: Scheduler config file with TLS [config-file-removed] | keep the judgement
+      ansible.builtin.set_fact:
+        _sfc_rm: "{{ _sj if _sfc_seen['config-file-arg'].created else {} }}"
+  always:
+    - name: Scheduler config file with TLS | restore TLS
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/tls_restore.yml"
+
+- name: Scheduler config file with TLS | state why the follow-up steps did not run
+  ansible.builtin.copy:
+    content: |
+      Not run: config-file-arg created no scheduler Deployment (see config-file-arg/scheduler.txt).
+    dest: "{{ _chk_dir }}/{{ item }}/scheduler.txt"
+    mode: "0644"
+  loop: [no-repeat-event, config-file-removed]
+  when: not _sfc_seen['config-file-arg'].created
+
+- name: Scheduler config file with TLS | record the follow-up results
+  vars:
+    _base: "{{ _sfc_seen['config-file-arg'] }}"
+    _tls: "{{ _ls_tls.enabled | default(false) | bool }}"
+    _no_base: "blocked: config-file-arg created no scheduler Deployment (see config-file-arg/scheduler.txt)"
+    _rolled: "{{ _base.created and (_sfc_env_patch.rc | default(1)) == 0 and 'KSERVE_PR_TESTER_ROLL' in (_sfc_roll.env | default([])) }}"
+    _removed: "{{ _base.created and (_sfc_rm_patch.rc | default(1)) == 0 and _sfc_rm.config_file | default('x') is none }}"
+    _back: "{{ _removed | bool and _sfc_rm.config_text | default(false) }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no-repeat-event: a scheduler change that keeps the command line sends no new MetricsSchemeNotApplied',
+            'result': 'PASS' if _rolled | bool and _base.events > 0 and (_sfc_roll.events | int) == (_base.events | int) else 'FAIL',
+            'detail': _no_base if not _base.created
+                      else ('blocked: config-file-arg got no MetricsSchemeNotApplied event to begin with (see config-file-arg/scheduler.txt)') if _base.events == 0
+                      else ('patching the env failed: ' ~ (_sfc_env_patch.stderr | default('') | regex_replace('\s+', ' '))) if (_sfc_env_patch.rc | default(1)) != 0
+                      else ('the scheduler Deployment never got the env change within ' ~ ls_scheduler_timeout ~ 's') if not _rolled | bool
+                      else ('events before ' ~ _base.events ~ ', after the env change ' ~ _sfc_roll.events
+                            ~ ('' if (_sfc_roll.events | int) == (_base.events | int) else '; latest: ' ~ _sfc_roll.event_message)),
+            'evidence': 'no-repeat-event/scheduler.txt'},
+           {'check': 'config-file-removed: the default --config-text comes back and --config-file is gone',
+            'result': 'PASS' if _back | bool else 'FAIL',
+            'detail': _no_base if not _base.created
+                      else ('patching the template failed: ' ~ (_sfc_rm_patch.stderr | default('') | regex_replace('\s+', ' '))) if (_sfc_rm_patch.rc | default(1)) != 0
+                      else ('--config-file still on the Deployment after ' ~ ls_scheduler_timeout ~ 's: ' ~ (_sfc_rm.args | default([]) | to_json | truncate(200))) if not _removed | bool
+                      else '--config-text present, no --config-file' if _back | bool
+                      else 'no --config-file, but no --config-text either: the scheduler has no config flag',
+            'evidence': 'config-file-removed/scheduler.txt'},
+           {'check': 'config-file-removed: the default config sets scheme https on metrics-data-source, no metrics flag left (TLS on)',
+            'result': 'PASS' if _back | bool and _tls | bool and _sfc_rm.config_text_scheme == 'https' and _sfc_rm.metrics_flags | length == 0 else 'FAIL',
+            'detail': _no_base if not _base.created
+                      else 'blocked: TLS is off (-e ls_enable_tls=false) (see tls-setting.txt)' if not _tls | bool
+                      else 'blocked: the default --config-text did not come back (see config-file-removed/scheduler.txt)' if not _back | bool
+                      else ('metrics-data-source scheme: ' ~ (_sfc_rm.config_text_scheme or 'not set')
+                            ~ '; metrics flags left: ' ~ (_sfc_rm.metrics_flags | join(' ') or 'none')),
+            'evidence': 'config-file-removed/scheduler.txt'}
+         ] }}
+
+- name: Scheduler config file with TLS | mark results that need the preset's scheme flag
+  ansible.builtin.set_fact:
+    _sfc_marked: >-
+      {{ _sfc_marked | default([]) + [
+           item | combine({'result': 'FAIL',
+                           'detail': 'blocked: the installed kserve-config-llm-scheduler does not add --model-server-metrics-scheme=https (see scheduler-preset-check.txt); observed: ' ~ item.detail})
+           if item.check is search('MetricsSchemeNotApplied|no --model-server-metrics-scheme') else item] }}
+  loop: "{{ _chk_results }}"
+  loop_control:
+    label: "{{ item.check }}"
+  when: not _sp_ok | bool
+
+- name: Scheduler config file with TLS | keep the marked results
+  ansible.builtin.set_fact:
+    _chk_results: "{{ _sfc_marked }}"
+  when: not _sp_ok | bool
+
+- name: Scheduler config file with TLS | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    cp_cleanup: "{{ ls_cleanup }}"
+    chk_objects:
+      - llminferenceservice/ls-sched-file
+      - llminferenceservice/ls-sched-file-eq
+      - llminferenceservice/ls-sched-http
+      - llminferenceservice/ls-sched-path
+      - llminferenceservice/ls-sched-skip
+      - configmap/ls-stub-vllm
+    chk_intro: >-
+      With LLMInferenceService TLS on (tls-setting.txt), the scheduler preset
+      adds --model-server-metrics-scheme=https (scheduler-preset-check.txt). A
+      scheduler configured by a file (--config-file) must still reconcile: the
+      flag is dropped, TLS serving stays, a MetricsSchemeNotApplied warning is
+      sent once, and the template's args are kept as they are. Metrics flags
+      the user sets on such a scheduler still fail with a
+      SchedulerReconcileError naming them. Removing --config-file brings back
+      the default --config-text with scheme https on metrics-data-source. The
+      scheduler runs a small image instead of the endpoint picker: only the
+      rendered Deployment, the status and the events are judged
+      (scheduler.txt).
+    chk_scenarios:
+      - id: config-file-arg
+        title: --config-file and its path as two args
+        shape: "scheduler `main` args `[--config-file, {{ ls_scheduler_config_path }}]`"
+        expect: "Deployment rendered with these args; --secure-serving=true, no --model-server-metrics-scheme; MetricsSchemeNotApplied event"
+        files: [scheduler.txt]
+      - id: config-file-equals
+        title: --config-file=<path>
+        shape: "scheduler `main` args `[--config-file={{ ls_scheduler_config_path }}]`"
+        expect: "same as config-file-arg; no --config-text added"
+        files: [scheduler.txt]
+      - id: user-http-scheme
+        title: --config-file plus --model-server-metrics-scheme=http
+        shape: "scheduler `main` args `[--config-file, {{ ls_scheduler_config_path }}, --model-server-metrics-scheme=http]`"
+        expect: "no Deployment; SchedulerWorkloadReady=False SchedulerReconcileError naming --model-server-metrics-scheme"
+        files: [scheduler.txt]
+      - id: user-metrics-path
+        title: --config-file plus --model-server-metrics-path
+        shape: "scheduler `main` args `[--config-file, {{ ls_scheduler_config_path }}, --model-server-metrics-path=/custom/metrics]`"
+        expect: "no Deployment; SchedulerReconcileError naming --model-server-metrics-path"
+        files: [scheduler.txt]
+      - id: user-skip-verify
+        title: --config-file plus --model-server-metrics-https-insecure-skip-verify
+        shape: "scheduler `main` args `[--config-file, {{ ls_scheduler_config_path }}, --model-server-metrics-https-insecure-skip-verify=true]`"
+        expect: "no Deployment; SchedulerReconcileError naming --model-server-metrics-https-insecure-skip-verify"
+        files: [scheduler.txt]
+      - id: no-repeat-event
+        title: config-file-arg with an env var added to the scheduler
+        shape: "env `KSERVE_PR_TESTER_ROLL=1` added; command line unchanged"
+        expect: "the Deployment gets the env; no new MetricsSchemeNotApplied event"
+        files: [scheduler.txt]
+      - id: config-file-removed
+        title: config-file-arg with the args removed from the scheduler template
+        shape: "scheduler `main` args removed"
+        expect: "--config-text back, no --config-file; metrics-data-source scheme https; no metrics flag"
+        files: [scheduler.txt]

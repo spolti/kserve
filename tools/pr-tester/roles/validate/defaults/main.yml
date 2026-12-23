@@ -261,6 +261,11 @@ llmisvc_checks:
     tasks: llmisvc/rust_frontend_tracing_args.yml
     needs_install: [llmisvc]
     enabled: true
+  - id: scheduler-config-file-tls
+    title: A scheduler configured by --config-file reconciles with TLS on
+    tasks: llmisvc/scheduler_config_file_tls.yml
+    needs_install: [llmisvc]
+    enabled: true
 
 # Seconds to wait for the workload pod to launch the stub vllm.
 ls_timeout: 240
@@ -279,6 +284,13 @@ ls_resources:
 # Version the stub reports to `vllm --version`; the launch scripts gate
 # optional arguments on it.
 ls_stub_vllm_version: "0.20.0"
+# scheduler-config-file-tls: seconds to wait for the scheduler Deployment (or
+# a scheduler reconcile error), and for a MetricsSchemeNotApplied event.
+ls_scheduler_timeout: 120
+ls_scheduler_event_wait: 20
+# Path given to the scheduler's --config-file. Never read: the scheduler runs
+# ls_image instead of the endpoint picker, only the rendered Deployment counts.
+ls_scheduler_config_path: /etc/epp/config.yaml
 # Never downloaded: storageInitializer is disabled for the stub services.
 ls_model_uri: "hf://facebook/opt-125m"
 ls_model_name: "facebook/opt-125m"
@@ -342,6 +354,34 @@ lg_sink_script: |
       def log_message(self, *args):
           pass
   http.server.ThreadingHTTPServer(("", 8080), H).serve_forever()
+
+# ---------------------------------------------------------------------------
+# Kueue suite: -e run_kueue_tests=true (pr-test.sh --kueue-tests).
+# The kserve-kueue manager (kserve-kueue/, its own image), deployed by the
+# check itself from the image built in this run (images_to_build
+# kserve-kueue-controller; PRs touching kserve-kueue/ get it automatically).
+# ---------------------------------------------------------------------------
+run_kueue_tests: false
+kueue_checks_only: ""
+kueue_checks:
+  - id: kueue-manager
+    title: The kserve-kueue manager starts, serves probes and metrics, and honors its options
+    tasks: kueue/kueue_manager.yml
+    enabled: true
+
+# Seconds to wait for a manager pod to be Ready (or crash), and to watch a
+# Ready one for restarts.
+kq_timeout: 120
+kq_stable_seconds: 20
+# Delete the managers, the client pod and the RBAC after the check.
+kq_cleanup: true
+# Sends the HTTPS /metrics requests: needs python3.
+kq_client_image: "{{ cp_image }}"
+kq_resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {cpu: 500m, memory: 256Mi}
+# Prefix of the cluster-scoped RBAC names (ClusterRoles and their bindings).
+kq_cluster_prefix: "kserve-pr-tester-kueue-{{ test_namespace }}"
 
 # ---------------------------------------------------------------------------
 # Model cache suite: -e run_model_cache_tests=true (pr-test.sh --model-cache-tests).

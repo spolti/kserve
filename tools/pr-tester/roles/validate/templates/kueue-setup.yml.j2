@@ -1,0 +1,101 @@
+{# Shared objects of the kueue-manager check (tasks/kueue/kueue_manager.yml):
+   the manager's ServiceAccount with what it needs for leader election and
+   for authenticating /metrics clients, a reader ServiceAccount allowed to GET
+   /metrics, and a client pod (runs as the reader) that sends the HTTPS
+   requests. Cluster-scoped names carry the test namespace. #}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kq-manager
+  namespace: {{ test_namespace }}
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kq-metrics-reader
+  namespace: {{ test_namespace }}
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+---
+# --leader-elect: the Lease and the leader election events.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kq-manager-leader-election
+  namespace: {{ test_namespace }}
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kq-manager-leader-election
+  namespace: {{ test_namespace }}
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: kq-manager-leader-election}
+subjects:
+  - {kind: ServiceAccount, name: kq-manager, namespace: {{ test_namespace }}}
+---
+# --metrics-secure: the manager reviews the tokens and access of its clients.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ kq_cluster_prefix }}-metrics-auth
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+  - apiGroups: [authorization.k8s.io]
+    resources: [subjectaccessreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ kq_cluster_prefix }}-metrics-auth
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ kq_cluster_prefix }}-metrics-auth}
+subjects:
+  - {kind: ServiceAccount, name: kq-manager, namespace: {{ test_namespace }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ kq_cluster_prefix }}-metrics-reader
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+rules:
+  - nonResourceURLs: [/metrics]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ kq_cluster_prefix }}-metrics-reader
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ kq_cluster_prefix }}-metrics-reader}
+subjects:
+  - {kind: ServiceAccount, name: kq-metrics-reader, namespace: {{ test_namespace }}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kq-client
+  namespace: {{ test_namespace }}
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+spec:
+  serviceAccountName: kq-metrics-reader
+  containers:
+    - name: client
+      image: {{ kq_client_image }}
+      command: ["sleep", "infinity"]
+      resources: {{ kq_resources | to_json }}

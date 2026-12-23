@@ -96,8 +96,11 @@ Deploy options:
                       evidence and summary.md under <sandbox>/evidence/agent
   --runtime-tests     Run every Python SDK check inside already deployed InferenceServices
                       (any Python runtime); evidence under <sandbox>/evidence/runtime
-  --llmisvc-tests     Run every LLMInferenceService check (vLLM launch arguments, tracing);
+  --llmisvc-tests     Run every LLMInferenceService check (vLLM launch arguments, tracing,
+                      scheduler config with TLS);
                       LLMISvc PRs get it automatically; evidence under <sandbox>/evidence/llmisvc
+  --kueue-tests       Run the kserve-kueue manager checks (needs the kserve-kueue-controller image);
+                      PRs touching kserve-kueue/ get it automatically; evidence under <sandbox>/evidence/kueue
   --models LIST       Comma-separated models: sklearn-iris,xgboost-iris,lightgbm-iris,sklearn-canary,sklearn-mms,llmisvc-opt-125m
                       ("none" deploys no model)
   --no-models         Deploy no model (same as --models none); check suites still run
@@ -130,6 +133,8 @@ Examples:
   $(basename "$0") deploy https://github.com/kserve/kserve/pull/1234
   $(basename "$0") deploy https://github.com/kserve/kserve/pull/5678 --cluster minikube --models sklearn-iris,xgboost-iris
   $(basename "$0") deploy https://gitlab.com/group/kserve/-/merge_requests/42 --cluster minikube --ssrf-tests
+  $(basename "$0") deploy https://github.com/kserve/kserve/pull/1234 --cluster minikube --llmisvc-tests --no-models
+  $(basename "$0") deploy https://github.com/kserve/kserve/pull/1234 --cluster minikube --kueue-tests --no-models
   $(basename "$0") cleanup 1234
   $(basename "$0") cleanup 1234 --keep-cluster
   $(basename "$0") setup-minikube
@@ -179,6 +184,8 @@ cmd_deploy() {
                 extra_args+=(-e "run_runtime_tests=true"); shift ;;
             --llmisvc-tests)
                 extra_args+=(-e "run_llmisvc_tests=true"); shift ;;
+            --kueue-tests)
+                extra_args+=(-e "run_kueue_tests=true"); shift ;;
             --no-live)
                 extra_args+=(-e "live_output=false"); shift ;;
             --models)

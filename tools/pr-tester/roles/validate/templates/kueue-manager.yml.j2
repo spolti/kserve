@@ -1,0 +1,54 @@
+{# One kserve-kueue manager for the kueue-manager check, with the PR-built
+   image and kq_sc.args, plus a Service for its metrics (8443 HTTPS, the
+   default; 8080 plain HTTP, when opted out) and probe (8081) ports. Expects kq_sc: {name, args}, _kq_image, _kq_pull_policy. #}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ kq_sc.name }}
+  namespace: {{ test_namespace }}
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester, app: {{ kq_sc.name }}}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: {{ kq_sc.name }}}
+  template:
+    metadata:
+      labels: {app: {{ kq_sc.name }}}
+    spec:
+      serviceAccountName: kq-manager
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: manager
+          image: {{ _kq_image }}
+          imagePullPolicy: {{ _kq_pull_policy }}
+          args: {{ kq_sc.args | to_json }}
+          ports:
+            - {name: metrics-https, containerPort: 8443}
+            - {name: metrics, containerPort: 8080}
+            - {name: probes, containerPort: 8081}
+            - {name: webhook, containerPort: 9443}
+          readinessProbe:
+            httpGet: {path: /readyz, port: 8081}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources: {{ kq_resources | to_json }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ kq_sc.name }}
+  namespace: {{ test_namespace }}
+  labels: {app.kubernetes.io/managed-by: kserve-pr-tester}
+spec:
+  selector: {app: {{ kq_sc.name }}}
+  ports:
+    - {name: metrics-https, port: 8443, targetPort: 8443}
+    - {name: metrics, port: 8080, targetPort: 8080}
+    - {name: probes, port: 8081, targetPort: 8081}

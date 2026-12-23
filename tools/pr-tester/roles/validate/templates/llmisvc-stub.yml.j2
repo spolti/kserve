@@ -1,5 +1,9 @@
 {# One LLMInferenceService whose main container runs the preset's launch script
-   with the stub vllm first on PATH. Expects ls_sc: {name, env, tracing}. #}
+   with the stub vllm first on PATH. Expects ls_sc: {name, env, tracing}.
+   Optional ls_sc.scheduler {args}: adds a managed scheduler whose main
+   container gets those args (the preset's command is kept), running the small
+   ls_image instead of the endpoint picker: only the rendered Deployment is
+   judged, the scheduler is never expected to run. #}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,6 +31,18 @@ spec:
     enabled: false
 {% if ls_sc.tracing | default(false) %}
   tracing: {}
+{% endif %}
+{% if ls_sc.scheduler is defined %}
+  router:
+    scheduler:
+      template:
+        containers:
+          - name: main
+            image: {{ ls_image }}
+            resources: {{ ls_resources | to_json }}
+{% if ls_sc.scheduler.args | default([]) | length > 0 %}
+            args: {{ ls_sc.scheduler.args | to_json }}
+{% endif %}
 {% endif %}
   template:
     containers:
