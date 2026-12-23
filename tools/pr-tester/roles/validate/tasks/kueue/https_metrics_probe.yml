@@ -1,0 +1,53 @@
+---
+# Requests a kserve-kueue manager's HTTPS /metrics from the client pod
+# (templates/kueue-setup.yml.j2) as no one, as the namespace's default
+# ServiceAccount (no access to /metrics) and as kq-metrics-reader (allowed).
+#
+# Expects kp: {id (scenario directory), service, port}.
+# Writes <id>/metrics-as-{none,default-sa,metrics-reader}.txt.
+# Sets _kq_https: {none, default-sa, metrics-reader: HTTP status or ERR_...,
+#                  <who>.go: go_goroutines lines in the whole body}.
+
+- name: "{{ _chk_label }} [{{ kp.id }}] | request HTTPS /metrics on {{ kp.port }} from the client pod"
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ kp.id) | quote }}
+    ns={{ test_namespace | quote }}
+    url="https://{{ kp.service }}.$ns.svc:{{ kp.port }}/metrics"
+    other=$(kubectl create token default -n "$ns" --duration=10m 2>/dev/null)
+    res=""
+    for who in none default-sa metrics-reader; do
+      kubectl exec -n "$ns" kq-client -- python3 -c '
+    import ssl, sys, urllib.error, urllib.request
+    url, who, other = sys.argv[1], sys.argv[2], sys.argv[3]
+    req = urllib.request.Request(url)
+    token = {"none": "", "default-sa": other}.get(who)
+    if token is None:
+        token = open("/var/run/secrets/kubernetes.io/serviceaccount/token").read().strip()
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    print("GET", url, "as", who)
+    try:
+        r = urllib.request.urlopen(req, context=ssl._create_unverified_context(), timeout=15)
+        # Count over the whole body: go_goroutines sorts well past the
+        # first few KB; the file keeps only the start of the body.
+        body = r.read().decode(errors="replace")
+        print(r.status)
+        print("go_goroutines lines:", sum(1 for l in body.splitlines() if l.startswith("go_goroutines ")))
+        print(body[:3000])
+    except urllib.error.HTTPError as e:
+        print(e.code); print(e.read(400).decode(errors="replace"))
+    except Exception as e:
+        print("ERR", type(e).__name__, e)
+    ' "$url" "$who" "$other" > "$d/metrics-as-$who.txt" 2>&1
+      code=$(sed -n 2p "$d/metrics-as-$who.txt" | cut -c1-80 | tr ' ' '_')
+      gor=$(sed -n 's/^go_goroutines lines: //p' "$d/metrics-as-$who.txt" | head -1); gor=${gor:-0}
+      res="$res $who=$code $who.go=$gor"
+    done
+    python3 -I -c 'import json,sys; print(json.dumps(dict(a.split("=", 1) for a in sys.argv[1:])))' $res
+  register: _kq_https_out
+  changed_when: false
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ kp.id }}] | keep the HTTPS results"
+  ansible.builtin.set_fact:
+    _kq_https: "{{ _kq_https_out.stdout | default('{}', true) | from_json }}"

@@ -1,0 +1,346 @@
+---
+# Behavior: the kserve-kueue manager (kserve-kueue/, its own image) runs as a
+# controller manager. With its defaults it becomes Ready, stays up, serves
+# /readyz and /healthz on 8081, and serves /metrics over HTTPS on 8443 to
+# authenticated and authorized clients only (nothing on plain-HTTP 8080),
+# without leader election. --metrics-secure=false --metrics-addr=:8080 opts
+# back into plain-HTTP metrics. --leader-elect makes it take the Lease
+# kserve-kueue-manager-leader-lock. --log-format=otel-json
+# writes OTel JSON log lines. An invalid --tls-min-version stops it at startup
+# with a clear error.
+#
+# There are no manifests for it yet: the check deploys the PR-built image
+# itself in the test namespace (templates/kueue-setup.yml.j2,
+# templates/kueue-manager.yml.j2), with only the RBAC each option needs.
+
+- name: Kueue manager | initialize
+  vars:
+    _prefix: "{{ (ko_docker_repo ~ '/') if cluster_type in ['crc', 'openshift'] else 'localhost/' if cluster_type == 'minikube' else '' }}"
+  ansible.builtin.set_fact:
+    _chk_dir: "{{ suite_check_dir }}"
+    _chk_label: Kueue manager
+    _chk_results: []
+    _kqs: {}
+    _kqp: {}
+    _kq_built: "{{ ('kserve-kueue-controller:' ~ pr_image_tag) in (built_images | default([])) }}"
+    _kq_image: "{{ _prefix }}kserve-kueue-controller:{{ pr_image_tag }}"
+    _kq_pull_policy: "{{ 'Always' if cluster_type in ['crc', 'openshift'] else 'IfNotPresent' }}"
+
+- name: Kueue manager | record the image precheck
+  ansible.builtin.copy:
+    content: |
+      Image: {{ _kq_image }}
+      Built in this run: {{ _kq_built | lower }}
+      Images built in this run: {{ built_images | default([]) | join(', ') or 'none' }}
+      {% if not _kq_built | bool %}
+      The image is built when the PR touches kserve-kueue/ or
+      kserve-kueue-controller.Dockerfile, or with
+      -e '{"images_to_build": [..., "kserve-kueue-controller"]}'.
+      {% endif %}
+    dest: "{{ _chk_dir }}/image-precheck.txt"
+    mode: "0644"
+
+- name: Kueue manager | run the scenarios
+  when: _kq_built | bool
+  block:
+    - name: Kueue manager | ensure the test namespace exists
+      ansible.builtin.shell: |
+        kubectl create namespace {{ test_namespace }} --dry-run=client -o yaml | kubectl apply -f -
+      changed_when: false
+
+    - name: Kueue manager | write the shared objects
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'kueue-setup.yml.j2') }}"
+        dest: "{{ _chk_dir }}/input-setup.yaml"
+        mode: "0644"
+
+    # A Lease left by an earlier run (-e kq_cleanup=false) would hide whether
+    # the defaults take one.
+    - name: Kueue manager | apply the shared objects, wait for the client pod
+      ansible.builtin.shell: |
+        d={{ _chk_dir | quote }}
+        ns={{ test_namespace | quote }}
+        kubectl delete lease kserve-kueue-manager-leader-lock -n "$ns" --ignore-not-found > "$d/setup.txt" 2>&1
+        kubectl apply -f "$d/input-setup.yaml" >> "$d/setup.txt" 2>&1 || exit 1
+        kubectl wait --for=condition=Ready pod/kq-client -n "$ns" --timeout={{ kq_timeout }}s >> "$d/setup.txt" 2>&1
+      register: _kq_setup
+      changed_when: true
+      failed_when: false
+
+    # --- defaults: secure metrics on 8443 ---
+    - name: Kueue manager [defaults] | run
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/manager_scenario.yml"
+      vars:
+        kq_sc: {id: defaults, name: kq-defaults, args: []}
+
+    - name: Kueue manager [defaults] | probe through the API server
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/proxy_probe.yml"
+      vars:
+        kp: {id: defaults, service: kq-defaults}
+      when: _kq.outcome == 'ready'
+
+    - name: Kueue manager [defaults] | request HTTPS /metrics on 8443
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/https_metrics_probe.yml"
+      vars:
+        kp: {id: defaults, service: kq-defaults, port: 8443}
+      when: _kq.outcome == 'ready' and _kq_setup.rc == 0
+
+    - name: Kueue manager [defaults] | keep the results
+      ansible.builtin.set_fact:
+        _kqs: "{{ _kqs | combine({'defaults': _kq}) }}"
+        _kqp: >-
+          {{ _kqp | combine({'defaults': (_kq_proxy if _kq.outcome == 'ready' else {}),
+                             'defaults-https': (_kq_https if _kq.outcome == 'ready' and _kq_setup.rc == 0 else {})}) }}
+
+    # --- leader-election ---
+    - name: Kueue manager [leader-election] | run
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/manager_scenario.yml"
+      vars:
+        kq_sc: {id: leader-election, name: kq-leader, args: [--leader-elect]}
+
+    - name: Kueue manager [leader-election] | wait for the Lease holder
+      ansible.builtin.command: >-
+        kubectl get lease kserve-kueue-manager-leader-lock -n {{ test_namespace }}
+        -o jsonpath='{.spec.holderIdentity}'
+      register: _kq_lease
+      changed_when: false
+      failed_when: false
+      retries: 12
+      delay: 5
+      until: _kq_lease.stdout | default('') | length > 0
+      ignore_errors: true
+      when: _kq.outcome == 'ready'
+
+    - name: Kueue manager [leader-election] | save the Lease
+      ansible.builtin.shell: |
+        kubectl get lease kserve-kueue-manager-leader-lock -n {{ test_namespace }} -o yaml \
+          > {{ (_chk_dir ~ '/leader-election/lease.txt') | quote }} 2>&1 || true
+      changed_when: false
+      when: _kq.outcome == 'ready'
+
+    - name: Kueue manager [leader-election] | keep the results
+      ansible.builtin.set_fact:
+        _kqs: "{{ _kqs | combine({'leader-election': _kq}) }}"
+        _kqp: "{{ _kqp | combine({'leader-election': {'holder': _kq_lease.stdout | default('')}}) }}"
+
+    # --- insecure-metrics: the opt-out to plain HTTP on 8080 ---
+    - name: Kueue manager [insecure-metrics] | run
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/manager_scenario.yml"
+      vars:
+        kq_sc: {id: insecure-metrics, name: kq-insecure, args: [--metrics-secure=false, "--metrics-addr=:8080"]}
+
+    - name: Kueue manager [insecure-metrics] | probe through the API server
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/proxy_probe.yml"
+      vars:
+        kp: {id: insecure-metrics, service: kq-insecure}
+      when: _kq.outcome == 'ready'
+
+    - name: Kueue manager [insecure-metrics] | keep the results
+      ansible.builtin.set_fact:
+        _kqs: "{{ _kqs | combine({'insecure-metrics': _kq}) }}"
+        _kqp: "{{ _kqp | combine({'insecure-metrics': (_kq_proxy if _kq.outcome == 'ready' else {})}) }}"
+
+    # --- otel-json-logs ---
+    - name: Kueue manager [otel-json-logs] | run
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/manager_scenario.yml"
+      vars:
+        kq_sc: {id: otel-json-logs, name: kq-otel, args: [--log-format=otel-json]}
+
+    - name: Kueue manager [otel-json-logs] | read the startup log line
+      ansible.builtin.shell: |
+        python3 -I -c '
+        import json, sys
+        out = {"line": "", "json": False, "body": "", "severity": "", "service": False}
+        for line in open(sys.argv[1], errors="replace"):
+            if "Starting the manager" not in line:
+                continue
+            out["line"] = line.strip()[:300]
+            try:
+                doc = json.loads(line)
+            except ValueError:
+                break
+            out.update(json=isinstance(doc, dict))
+            if out["json"]:
+                out.update(body=str(doc.get("body", "")), severity=str(doc.get("severity_text", "")),
+                           service="kserve-kueue" in json.dumps(doc))
+            break
+        print(json.dumps(out))
+        ' {{ (_chk_dir ~ '/otel-json-logs/manager.log') | quote }} | tee {{ (_chk_dir ~ '/otel-json-logs/otel-line.txt') | quote }}
+      register: _kq_probe_otel
+      changed_when: false
+      failed_when: false
+      when: _kq.outcome == 'ready'
+
+    - name: Kueue manager [otel-json-logs] | keep the results
+      ansible.builtin.set_fact:
+        _kqs: "{{ _kqs | combine({'otel-json-logs': _kq}) }}"
+        _kqp: "{{ _kqp | combine({'otel-json-logs': (_kq_probe_otel.stdout | default('{}', true) | from_json)}) }}"
+
+    # --- bad-tls-version ---
+    - name: Kueue manager [bad-tls-version] | run
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/kueue/manager_scenario.yml"
+      vars:
+        kq_sc: {id: bad-tls-version, name: kq-bad-tls, args: [--tls-min-version=VersionTLS99]}
+
+    - name: Kueue manager [bad-tls-version] | keep the results
+      ansible.builtin.set_fact:
+        _kqs: "{{ _kqs | combine({'bad-tls-version': _kq}) }}"
+
+- name: Kueue manager | record results
+  vars:
+    _nb: "blocked: the kserve-kueue-controller image was not built in this run (see image-precheck.txt)"
+    _none: {outcome: not-run, pod: '', reason: '', reason_evidence: image-precheck.txt, stable: false, log: '', restarts: 0}
+    _d: "{{ _kqs['defaults'] | default(_none) }}"
+    _l: "{{ _kqs['leader-election'] | default(_none) }}"
+    _i: "{{ _kqs['insecure-metrics'] | default(_none) }}"
+    _o: "{{ _kqs['otel-json-logs'] | default(_none) }}"
+    _b: "{{ _kqs['bad-tls-version'] | default(_none) }}"
+    _dp: "{{ _kqp['defaults'] | default({}) }}"
+    _dh: "{{ _kqp['defaults-https'] | default({}) }}"
+    _lp: "{{ _kqp['leader-election'] | default({}) }}"
+    _ip: "{{ _kqp['insecure-metrics'] | default({}) }}"
+    _op: "{{ _kqp['otel-json-logs'] | default({}) }}"
+    _setup_ok: "{{ (_kq_setup.rc | default(1)) == 0 }}"
+    # Detail of the results that need a Ready manager, when it is not.
+    _bd: "{{ _nb if _d.outcome == 'not-run' else 'blocked: the manager is not Ready (' ~ _d.outcome ~ '): ' ~ _d.reason ~ ' (see ' ~ _d.reason_evidence ~ ')' }}"
+    _https_ok: "{{ _d.outcome == 'ready' and _setup_ok | bool }}"
+    _bh: "{{ _bd if _d.outcome != 'ready' else 'blocked: the shared objects or the client pod did not come up (see setup.txt)' }}"
+    _bl: "{{ _nb if _l.outcome == 'not-run' else 'blocked: the manager is not Ready (' ~ _l.outcome ~ '): ' ~ _l.reason ~ ' (see ' ~ _l.reason_evidence ~ ')' }}"
+    _bi: "{{ _nb if _i.outcome == 'not-run' else 'blocked: the manager is not Ready (' ~ _i.outcome ~ '): ' ~ _i.reason ~ ' (see ' ~ _i.reason_evidence ~ ')' }}"
+    _bo: "{{ _nb if _o.outcome == 'not-run' else 'blocked: the manager is not Ready (' ~ _o.outcome ~ '): ' ~ _o.reason ~ ' (see ' ~ _o.reason_evidence ~ ')' }}"
+    _tls_msg: unable to resolve TLS configuration
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ [
+           {'check': 'precheck: the kserve-kueue-controller image was built in this run',
+            'result': 'PASS' if _kq_built | bool else 'FAIL',
+            'detail': _kq_image ~ (' built' if _kq_built | bool else ' not built; images built: ' ~ (built_images | default([]) | join(', ') or 'none')),
+            'evidence': 'image-precheck.txt'},
+           {'check': 'defaults: the manager becomes Ready and stays up for ' ~ kq_stable_seconds ~ 's',
+            'result': 'PASS' if _d.stable | bool else 'FAIL',
+            'detail': ('Ready, no restart after ' ~ kq_stable_seconds ~ 's more') if _d.stable | bool
+                      else ('Ready, then ' ~ _d.restarts ~ ' restart(s) or no longer Ready within ' ~ kq_stable_seconds ~ 's') if _d.outcome == 'ready'
+                      else (_nb if _d.outcome == 'not-run' else _d.outcome ~ ': ' ~ _d.reason),
+            'evidence': 'defaults/pod-state.txt' if _d.outcome == 'ready' else _d.reason_evidence},
+           {'check': 'defaults: /readyz and /healthz answer ok on 8081',
+            'result': 'PASS' if _d.outcome == 'ready' and _dp['readyz.rc'] | default('1') == '0' and _dp['healthz.rc'] | default('1') == '0' else 'FAIL',
+            'detail': ('/readyz: exit ' ~ _dp['readyz.rc'] | default('?') ~ ' ' ~ _dp['readyz.body'] | default('')
+                       ~ '; /healthz: exit ' ~ _dp['healthz.rc'] | default('?') ~ ' ' ~ _dp['healthz.body'] | default(''))
+                      if _d.outcome == 'ready' else _bd,
+            'evidence': 'defaults/readyz.txt' if _d.outcome == 'ready' else _d.reason_evidence},
+           {'check': 'defaults: HTTPS /metrics on 8443 refuses a request without a token (401)',
+            'result': 'PASS' if _https_ok | bool and _dh.none | default('') == '401' else 'FAIL',
+            'detail': ('HTTP ' ~ (_dh.none | default('no answer') | replace('_', ' '))) if _https_ok | bool else _bh,
+            'evidence': 'defaults/metrics-as-none.txt' if _https_ok | bool else _d.reason_evidence},
+           {'check': 'defaults: HTTPS /metrics on 8443 refuses a token without access to /metrics (403)',
+            'result': 'PASS' if _https_ok | bool and _dh['default-sa'] | default('') == '403' else 'FAIL',
+            'detail': ('HTTP ' ~ (_dh['default-sa'] | default('no answer') | replace('_', ' ')) ~ ' for the default ServiceAccount')
+                      if _https_ok | bool else _bh,
+            'evidence': 'defaults/metrics-as-default-sa.txt' if _https_ok | bool else _d.reason_evidence},
+           {'check': 'defaults: HTTPS /metrics on 8443 serves a token allowed to GET /metrics (200)',
+            'result': 'PASS' if _https_ok | bool and _dh['metrics-reader'] | default('') == '200' and _dh['metrics-reader.go'] | default('0') | int > 0 else 'FAIL',
+            'detail': ('HTTP ' ~ (_dh['metrics-reader'] | default('no answer') | replace('_', ' ')) ~ ' for kq-metrics-reader, go_goroutines '
+                       ~ ('present' if _dh['metrics-reader.go'] | default('0') | int > 0 else 'missing'))
+                      if _https_ok | bool else _bh,
+            'evidence': 'defaults/metrics-as-metrics-reader.txt' if _https_ok | bool else _d.reason_evidence},
+           {'check': 'defaults: nothing serves plain-HTTP /metrics on 8080',
+            'result': 'PASS' if _d.outcome == 'ready' and _dp['metrics.rc'] | default('0') != '0' else 'FAIL',
+            'detail': (('refused: ' ~ _dp['metrics.body'] | default('')) if _dp['metrics.rc'] | default('0') != '0'
+                       else ('plain-HTTP /metrics answered: ' ~ _dp['metrics.body'] | default('')))
+                      if _d.outcome == 'ready' else _bd,
+            'evidence': 'defaults/metrics.txt' if _d.outcome == 'ready' else _d.reason_evidence},
+           {'check': 'defaults: no leader election Lease without --leader-elect',
+            'result': 'PASS' if _d.outcome == 'ready' and _dp.lease | default('') == 'absent' else 'FAIL',
+            'detail': ('Lease kserve-kueue-manager-leader-lock ' ~ _dp.lease | default('not checked')) if _d.outcome == 'ready' else _bd,
+            'evidence': 'defaults/lease.txt' if _d.outcome == 'ready' else _d.reason_evidence},
+           {'check': 'leader-election: the manager becomes Ready with --leader-elect',
+            'result': 'PASS' if _l.outcome == 'ready' else 'FAIL',
+            'detail': 'Ready' if _l.outcome == 'ready' else (_nb if _l.outcome == 'not-run' else _l.outcome ~ ': ' ~ _l.reason),
+            'evidence': 'leader-election/pod-state.txt' if _l.outcome == 'ready' else _l.reason_evidence},
+           {'check': 'leader-election: the manager holds the Lease kserve-kueue-manager-leader-lock',
+            'result': 'PASS' if _l.outcome == 'ready' and _l.pod | length > 0 and (_lp.holder | default('')).startswith(_l.pod) else 'FAIL',
+            'detail': ('holder ' ~ (_lp.holder | default('') or 'none within 60s') ~ ', pod ' ~ _l.pod) if _l.outcome == 'ready' else _bl,
+            'evidence': 'leader-election/lease.txt' if _l.outcome == 'ready' else _l.reason_evidence},
+           {'check': 'insecure-metrics: the manager becomes Ready with --metrics-secure=false --metrics-addr=:8080',
+            'result': 'PASS' if _i.outcome == 'ready' else 'FAIL',
+            'detail': 'Ready' if _i.outcome == 'ready' else (_nb if _i.outcome == 'not-run' else _i.outcome ~ ': ' ~ _i.reason),
+            'evidence': 'insecure-metrics/pod-state.txt' if _i.outcome == 'ready' else _i.reason_evidence},
+           {'check': 'insecure-metrics: /metrics on 8080 serves Prometheus metrics over plain HTTP',
+            'result': 'PASS' if _i.outcome == 'ready' and _ip['metrics.rc'] | default('1') == '0' and _ip['metrics.go'] | default('0') | int > 0 else 'FAIL',
+            'detail': ('exit ' ~ _ip['metrics.rc'] | default('?') ~ ', go_goroutines ' ~ ('present' if _ip['metrics.go'] | default('0') | int > 0 else 'missing')
+                       ~ ': ' ~ _ip['metrics.body'] | default(''))
+                      if _i.outcome == 'ready' else _bi,
+            'evidence': 'insecure-metrics/metrics.txt' if _i.outcome == 'ready' else _i.reason_evidence},
+           {'check': 'otel-json-logs: the manager becomes Ready with --log-format=otel-json',
+            'result': 'PASS' if _o.outcome == 'ready' else 'FAIL',
+            'detail': 'Ready' if _o.outcome == 'ready' else (_nb if _o.outcome == 'not-run' else _o.outcome ~ ': ' ~ _o.reason),
+            'evidence': 'otel-json-logs/pod-state.txt' if _o.outcome == 'ready' else _o.reason_evidence},
+           {'check': 'otel-json-logs: log lines are OTel JSON (body, severity_text, service.name kserve-kueue)',
+            'result': 'PASS' if _o.outcome == 'ready' and _op.json | default(false) and _op.body | default('') == 'Starting the manager'
+                                and _op.severity | default('') == 'INFO' and _op.service | default(false) else 'FAIL',
+            'detail': (('"Starting the manager" is not in the log' if not _op.line | default('')
+                        else ('not JSON: ' ~ _op.line) if not _op.json | default(false)
+                        else ('body ' ~ _op.body ~ ', severity_text ' ~ (_op.severity or 'missing') ~ ', service.name kserve-kueue '
+                              ~ ('present' if _op.service else 'missing'))))
+                      if _o.outcome == 'ready' else _bo,
+            'evidence': 'otel-json-logs/otel-line.txt' if _o.outcome == 'ready' else _o.reason_evidence},
+           {'check': 'bad-tls-version: --tls-min-version=VersionTLS99 stops the manager with "unable to resolve TLS configuration"',
+            'result': 'PASS' if _b.outcome == 'crashed' and _tls_msg in _b.log else 'FAIL',
+            'detail': _nb if _b.outcome == 'not-run'
+                      else ('exited: ' ~ (_b.log.splitlines() | select('search', _tls_msg) | first | truncate(300))) if _b.outcome == 'crashed' and _tls_msg in _b.log
+                      else ('exited without that message: ' ~ _b.reason) if _b.outcome == 'crashed'
+                      else 'the manager accepted it and became Ready' if _b.outcome == 'ready'
+                      else (_b.outcome ~ ': ' ~ _b.reason),
+            'evidence': 'bad-tls-version/manager-previous.log' if _b.outcome == 'crashed' and (_b.restarts | int) > 0
+                        else 'bad-tls-version/manager.log' if _b.outcome in ['crashed', 'ready'] else _b.reason_evidence}
+         ] }}
+
+- name: Kueue manager | clean up
+  ansible.builtin.shell: |
+    ns={{ test_namespace | quote }}
+    kubectl delete deployment,service kq-defaults kq-leader kq-insecure kq-otel kq-bad-tls -n "$ns" --ignore-not-found --timeout=120s
+    kubectl delete pod kq-client -n "$ns" --ignore-not-found --timeout=60s
+    kubectl delete lease kserve-kueue-manager-leader-lock -n "$ns" --ignore-not-found
+    kubectl delete rolebinding,role kq-manager-leader-election -n "$ns" --ignore-not-found
+    kubectl delete serviceaccount kq-manager kq-metrics-reader -n "$ns" --ignore-not-found
+    kubectl delete clusterrolebinding,clusterrole {{ kq_cluster_prefix }}-metrics-auth {{ kq_cluster_prefix }}-metrics-reader --ignore-not-found
+  changed_when: true
+  failed_when: false
+  when: kq_cleanup | bool and _kq_built | bool
+
+- name: Kueue manager | write summary.md
+  vars:
+    _chk_title: "{{ suite_check.title }}"
+    _chk_intro: >-
+      The kserve-kueue manager has no manifests yet, so the check deploys the
+      PR-built image ({{ _kq_image }}) in the test namespace with only the
+      RBAC each option needs (input-setup.yaml). Each scenario is one
+      Deployment with different arguments (input-manager.yaml). Probes go
+      through the API server service proxy; the HTTPS /metrics requests come
+      from a client pod running as kq-metrics-reader.
+    _chk_scenarios:
+      - {id: defaults, title: No arguments, shape: "`args: []`",
+         expect: "Ready and stable; /readyz and /healthz ok; HTTPS /metrics on 8443: 401 without a token, 403 for the default ServiceAccount, 200 for kq-metrics-reader; nothing on plain-HTTP 8080; no Lease",
+         files: [pod-state.txt, readyz.txt, metrics-as-none.txt, metrics-as-default-sa.txt, metrics-as-metrics-reader.txt, metrics.txt, lease.txt]}
+      - {id: leader-election, title: Leader election, shape: "`--leader-elect`",
+         expect: "Ready; holds the Lease kserve-kueue-manager-leader-lock", files: [pod-state.txt, lease.txt]}
+      - {id: insecure-metrics, title: Plain-HTTP metrics opt-out, shape: "`--metrics-secure=false --metrics-addr=:8080`",
+         expect: "Ready; Prometheus /metrics over plain HTTP on 8080",
+         files: [pod-state.txt, metrics.txt]}
+      - {id: otel-json-logs, title: OTel JSON logs, shape: "`--log-format=otel-json`",
+         expect: "the startup line is JSON with body, severity_text INFO and service.name kserve-kueue", files: [pod-state.txt, otel-line.txt]}
+      - {id: bad-tls-version, title: Invalid TLS minimum version, shape: "`--tls-min-version=VersionTLS99`",
+         expect: "exits with unable to resolve TLS configuration", files: [pod-state.txt, manager-previous.log, manager.log]}
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'check-summary.md.j2') }}"
+    dest: "{{ _chk_dir }}/summary.md"
+    mode: "0644"
+
+- name: Kueue manager | hand results to the suite
+  ansible.builtin.set_fact:
+    _suite_results: >-
+      {{ _suite_results + [item | combine({'group': suite_check.id,
+                                           'evidence': suite_check.id ~ '/' ~ item.evidence})] }}
+  loop: "{{ _chk_results }}"
+  loop_control:
+    label: "{{ item.check }}"

@@ -1,0 +1,135 @@
+---
+# One LLMInferenceService with a managed scheduler (templates/llmisvc-stub.yml.j2
+# with ls_sc.scheduler): apply it, wait for the scheduler Deployment or a
+# scheduler reconcile error, then judge them (scheduler_read.yml).
+#
+# Expects ss: {id, name, args (scheduler main args), expect_event (bool)}, and
+# the facts of predictor/frame_begin.yml.
+# Sets _ss:
+#   outcome          created | error | panic | admission-rejected | timeout | setup-error
+#   j                the judge JSON of scheduler_read.yml
+#   panics           controller panic lines naming the service
+#   reason           why there is no scheduler Deployment ('' when created)
+#   reason_evidence  file, relative to the check directory, that shows it
+
+- name: "{{ _chk_label }} [{{ ss.id }}] | initialize"
+  ansible.builtin.set_fact:
+    _ss_adm: {}
+    _ss_wait: {}
+    _ss_error: ""
+    _sj: {}
+
+- name: "{{ _chk_label }} [{{ ss.id }}] | start evidence"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: "{{ _chk_label }} [{{ ss.id }}]"
+    ev_dir: "{{ _chk_dir }}/{{ ss.id }}"
+
+- name: "{{ _chk_label }} [{{ ss.id }}] | run scenario"
+  vars:
+    ls_sc: {name: "{{ ss.name }}", env: [], scheduler: {args: "{{ ss.args }}"}}
+  block:
+    - name: "{{ _chk_label }} [{{ ss.id }}] | write input manifest"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'llmisvc-stub.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-llmisvc.yaml"
+        mode: "0644"
+
+    - name: "{{ _chk_label }} [{{ ss.id }}] | apply"
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl apply -f input-llmisvc.yaml > apply-output.txt 2> admission-stderr.txt
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _ss_adm
+      changed_when: true
+      failed_when: false
+
+    - name: "{{ _chk_label }} [{{ ss.id }}] | wait for the scheduler Deployment (or a scheduler error, or a controller panic)"
+      ansible.builtin.shell: |
+        ns={{ test_namespace | quote }}
+        if kubectl get deployment {{ (ss.name ~ '-kserve-router-scheduler') | quote }} -n "$ns" -o name >/dev/null 2>&1; then
+          echo created; exit 0
+        fi
+        r=$(kubectl get llminferenceservice {{ ss.name | quote }} -n "$ns" \
+              -o jsonpath='{.status.conditions[?(@.type=="SchedulerWorkloadReady")].reason}' 2>/dev/null)
+        if [ "$r" = SchedulerReconcileError ]; then echo error; exit 0; fi
+        if kubectl logs -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+             -c {{ ev_controller_container | quote }} --tail=-1 --since-time={{ _ev_since | quote }} 2>/dev/null \
+           | grep -E {{ evidence_panic_regex | quote }} | grep -q {{ ss.name | quote }}; then
+          echo panic; exit 0
+        fi
+        echo waiting
+      register: _ss_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (ls_scheduler_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: _ss_wait.stdout != 'waiting'
+      ignore_errors: true
+      when: _ss_adm.rc == 0
+
+    # The recorder sends events asynchronously.
+    - name: "{{ _chk_label }} [{{ ss.id }}] | wait for the MetricsSchemeNotApplied event"
+      ansible.builtin.shell: |
+        kubectl get events -n {{ test_namespace | quote }} \
+          --field-selector {{ ('involvedObject.kind=LLMInferenceService,involvedObject.name=' ~ ss.name ~ ',reason=MetricsSchemeNotApplied') | quote }} \
+          -o name 2>/dev/null | head -1
+      register: _ss_event
+      changed_when: false
+      failed_when: false
+      retries: "{{ (ls_scheduler_event_wait | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: _ss_event.stdout | length > 0
+      ignore_errors: true
+      when:
+        - ss.expect_event | default(false)
+        - (_ss_wait.stdout | default('')) == 'created'
+
+    - name: "{{ _chk_label }} [{{ ss.id }}] | read and judge"
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/scheduler_read.yml"
+      vars:
+        sr: {dir: "{{ ss.id }}", name: "{{ ss.name }}"}
+      when: _ss_adm.rc == 0
+
+  rescue:
+    - name: "{{ _chk_label }} [{{ ss.id }}] | record setup error"
+      ansible.builtin.set_fact:
+        _ss_error: >-
+          {{ ((ansible_failed_task.name | default('')) ~ ': ' ~ (ansible_failed_result.msg | default(''))
+              ~ ' ' ~ (ansible_failed_result.stderr | default(''))) | trim | regex_replace('\s+', ' ') | truncate(300) }}
+
+  always:
+    - name: "{{ _chk_label }} [{{ ss.id }}] | collect evidence"
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: "{{ _chk_label }} [{{ ss.id }}]"
+        ev_objects: ["llminferenceservice/{{ ss.name }}", "deployment/{{ ss.name }}-kserve-router-scheduler"]
+        ev_match: ["{{ ss.name }}"]
+
+- name: "{{ _chk_label }} [{{ ss.id }}] | summarize scenario"
+  vars:
+    _admitted: "{{ (_ss_adm.rc | default(1)) == 0 }}"
+    _o: >-
+      {{ 'setup-error' if _ss_error | length > 0
+         else 'admission-rejected' if not _admitted | bool
+         else (_ss_wait.stdout | default('timeout') | replace('waiting', 'timeout')) }}
+    _sched: "{{ _sj.scheduler | default({}) }}"
+    _first_false: "{{ (_sj.conditions | default([])) | select('search', '=False') | first | default('no status') }}"
+  ansible.builtin.set_fact:
+    _ss:
+      outcome: "{{ _o }}"
+      j: "{{ _sj }}"
+      panics: "{{ _ev.stdout_lines | default([]) }}"
+      reason: >-
+        {{ '' if _o == 'created'
+           else ('setup error: ' ~ _ss_error) if _o == 'setup-error'
+           else ('rejected at admission: ' ~ (_ss_adm.stderr | default('') | regex_replace('\s+', ' ') | truncate(300))) if _o == 'admission-rejected'
+           else ('controller panicked: ' ~ (_ev.stdout_lines | default(['see the controller log']) | first)) if _o == 'panic'
+           else ('SchedulerWorkloadReady=False ' ~ _sched.reason | default('') ~ ': ' ~ _sched.message | default('')) if _o == 'error'
+           else ('no scheduler Deployment within ' ~ ls_scheduler_timeout ~ 's: ' ~ _first_false) }}
+      reason_evidence: >-
+        {{ ss.id ~ '/' ~ ('admission-stderr.txt' if _o == 'admission-rejected'
+                          else 'controller-panics-this-scenario-summary.txt' if _o == 'panic'
+                          else 'scheduler.txt') }}

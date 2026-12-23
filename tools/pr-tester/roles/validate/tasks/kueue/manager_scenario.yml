@@ -1,0 +1,123 @@
+---
+# One kserve-kueue manager scenario: apply templates/kueue-manager.yml.j2,
+# wait until the pod is Ready, crashes, cannot pull its image, or the timeout
+# passes; for a Ready pod, watch it for kq_stable_seconds more.
+#
+# Expects kq_sc: {id, name, args}, and _chk_dir, _chk_label, _kq_image,
+# _kq_pull_policy (kueue_manager.yml).
+# Writes into <id>/: input-manager.yaml, apply.txt, pod-state.txt,
+# manager.log, manager-previous.log (empty unless it restarted), describe.txt,
+# events.txt.
+# Sets _kq:
+#   outcome          ready | crashed | image-error | timeout | apply-failed
+#   pod              pod name ('' when there is none)
+#   stable           Ready at the end of the watch with no restart (ready only)
+#   restarts         restart count at the end
+#   log              the manager log: the previous container's after a restart
+#   reason           why the pod is not Ready ('' when ready)
+#   reason_evidence  file, relative to the check directory, that shows it
+
+- name: "{{ _chk_label }} [{{ kq_sc.id }}] | create the scenario directory"
+  ansible.builtin.file:
+    path: "{{ _chk_dir }}/{{ kq_sc.id }}"
+    state: directory
+    mode: "0755"
+
+- name: "{{ _chk_label }} [{{ kq_sc.id }}] | write the manager manifest"
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'kueue-manager.yml.j2') }}"
+    dest: "{{ _chk_dir }}/{{ kq_sc.id }}/input-manager.yaml"
+    mode: "0644"
+
+- name: "{{ _chk_label }} [{{ kq_sc.id }}] | apply the manager"
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ kq_sc.id) | quote }}
+    kubectl apply -f "$d/input-manager.yaml" > "$d/apply.txt" 2>&1
+  register: _kq_apply
+  changed_when: true
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ kq_sc.id }}] | wait for Ready, a crash or an image error"
+  ansible.builtin.shell: |
+    ns={{ test_namespace | quote }}
+    sel={{ ('app=' ~ kq_sc.name) | quote }}
+    p=$(kubectl get pods -n "$ns" -l "$sel" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    [ -n "$p" ] || { echo waiting; exit 0; }
+    get() { kubectl get pod -n "$ns" "$p" -o jsonpath="$1" 2>/dev/null; }
+    [ "$(get '{.status.conditions[?(@.type=="Ready")].status}')" = True ] && { echo ready; exit 0; }
+    case "$(get '{.status.containerStatuses[0].state.waiting.reason}')" in
+      ErrImagePull|ImagePullBackOff|InvalidImageName|ErrImageNeverPull) echo image-error; exit 0 ;;
+    esac
+    [ "$(get '{.status.containerStatuses[0].restartCount}')" -gt 0 ] 2>/dev/null && { echo crashed; exit 0; }
+    [ -n "$(get '{.status.containerStatuses[0].state.terminated.reason}')" ] && { echo crashed; exit 0; }
+    echo waiting
+  register: _kq_wait
+  changed_when: false
+  failed_when: false
+  retries: "{{ (kq_timeout | int / 5) | round(0, 'ceil') | int }}"
+  delay: 5
+  until: _kq_wait.stdout != 'waiting'
+  ignore_errors: true
+  when: _kq_apply.rc == 0
+
+- name: "{{ _chk_label }} [{{ kq_sc.id }}] | watch the Ready manager for {{ kq_stable_seconds }}s"
+  ansible.builtin.pause:
+    seconds: "{{ kq_stable_seconds }}"
+  when: (_kq_wait.stdout | default('')) == 'ready'
+
+- name: "{{ _chk_label }} [{{ kq_sc.id }}] | collect pod state and logs"
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ kq_sc.id) | quote }}
+    ns={{ test_namespace | quote }}
+    sel={{ ('app=' ~ kq_sc.name) | quote }}
+    p=$(kubectl get pods -n "$ns" -l "$sel" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    if [ -z "$p" ]; then
+      echo "no pod (selector $sel)" > "$d/pod-state.txt"
+      echo "No pod: the manager never ran (see pod-state.txt)." > "$d/manager.log"
+      : > "$d/describe.txt"
+    else
+      kubectl get pod -n "$ns" "$p" -o jsonpath='pod={.metadata.name} phase={.status.phase} ready={.status.conditions[?(@.type=="Ready")].status} restarts={.status.containerStatuses[0].restartCount}{"\n"}state={.status.containerStatuses[0].state}{"\n"}lastState={.status.containerStatuses[0].lastState}{"\n"}' \
+        > "$d/pod-state.txt" 2>&1
+      kubectl logs -n "$ns" "$p" --tail=-1 > "$d/manager.log" 2>&1 || true
+      # Empty when the container never restarted.
+      kubectl logs -n "$ns" "$p" --previous --tail=-1 > "$d/manager-previous.log" 2>/dev/null || : > "$d/manager-previous.log"
+      kubectl describe pod -n "$ns" "$p" > "$d/describe.txt" 2>&1 || true
+    fi
+    kubectl get events -n "$ns" --field-selector "involvedObject.name=$p" \
+      --sort-by=.lastTimestamp > "$d/events.txt" 2>&1 || true
+    r=$(kubectl get pod -n "$ns" "$p" -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null)
+    ready=$(kubectl get pod -n "$ns" "$p" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+    printf '{"pod": "%s", "restarts": %s, "ready": "%s"}\n' "$p" "${r:-0}" "$ready"
+  register: _kq_state
+  changed_when: false
+  when: _kq_apply.rc == 0
+
+- name: "{{ _chk_label }} [{{ kq_sc.id }}] | summarize scenario"
+  vars:
+    _dir: "{{ _chk_dir ~ '/' ~ kq_sc.id }}"
+    _st: "{{ (_kq_state.stdout | default('{}', true)) | from_json }}"
+    _o: >-
+      {{ 'apply-failed' if _kq_apply.rc != 0
+         else (_kq_wait.stdout | default('timeout') | replace('waiting', 'timeout')) }}
+    _prev: "{{ lookup('file', _dir ~ '/manager-previous.log', errors='ignore') | default('', true) }}"
+    _cur: "{{ lookup('file', _dir ~ '/manager.log', errors='ignore') | default('', true) }}"
+    _pod_state: "{{ (lookup('file', _dir ~ '/pod-state.txt', errors='ignore') | default('', true)).splitlines() | first | default('') }}"
+    _last_err: "{{ (_prev or _cur).splitlines() | select('search', '(?i)error|unable|unsupported|invalid') | last | default('') }}"
+  ansible.builtin.set_fact:
+    _kq:
+      outcome: "{{ _o }}"
+      pod: "{{ _st.pod | default('') }}"
+      restarts: "{{ _st.restarts | default(0) | int }}"
+      stable: "{{ _o == 'ready' and _st.ready | default('') == 'True' and (_st.restarts | default(0) | int) == 0 }}"
+      log: "{{ _prev or _cur }}"
+      reason: >-
+        {{ '' if _o == 'ready'
+           else ('kubectl apply failed: ' ~ (lookup('file', _dir ~ '/apply.txt', errors='ignore') | default('', true) | regex_replace('\s+', ' ') | truncate(300))) if _o == 'apply-failed'
+           else ('the image cannot be pulled: ' ~ _pod_state) if _o == 'image-error'
+           else ('the manager exited: ' ~ (_last_err | truncate(300) or _pod_state)) if _o == 'crashed'
+           else ('not Ready within ' ~ kq_timeout ~ 's: ' ~ _pod_state) }}
+      reason_evidence: >-
+        {{ kq_sc.id ~ '/' ~ ('apply.txt' if _o == 'apply-failed'
+                             else 'manager-previous.log' if _o == 'crashed' and _prev | length > 0
+                             else 'manager.log' if _o == 'crashed'
+                             else 'pod-state.txt') }}

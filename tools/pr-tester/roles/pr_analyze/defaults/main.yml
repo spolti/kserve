@@ -15,6 +15,10 @@ _component_rules:
   - pattern: "(cmd/localmodel|cmd/localmodelnode|pkg/controller/v1alpha1/localmodel|pkg/controller/v1alpha1/localmodelnode|pkg/localmodelcache|pkg/apis/serving/v1alpha1/local_model|config/localmodel|config/components/localmodel|charts/kserve-localmodel)"
     component: localmodel
 
+  # kserve-kueue manager (separate Go module with its own image)
+  - pattern: "(kserve-kueue/|kserve-kueue-controller\\.Dockerfile)"
+    component: kueue
+
   # Inference agent sidecar
   - pattern: "(cmd/agent|pkg/agent|pkg/batcher|pkg/logger)"
     component: agent
@@ -65,6 +69,14 @@ _component_config:
     # Check suites turned on for the component (run_<suite>_tests=true);
     # -e run_<suite>_tests=false still turns one off.
     suites: ["llmisvc"]
+
+  # The kueue checks deploy the manager themselves; the kserve install only
+  # provides the cluster the rest of the pipeline expects.
+  kueue:
+    install_types: ["kserve"]
+    images: ["controller", "kserve-kueue-controller"]
+    models: []
+    suites: ["kueue"]
 
   localmodel:
     install_types: ["kserve", "localmodel"]

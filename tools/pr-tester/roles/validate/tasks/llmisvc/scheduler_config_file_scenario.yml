@@ -1,0 +1,70 @@
+---
+# One scheduler-config-file-tls scenario and its results.
+#
+# Expects sfc: {id, name, args, kind: accepted | rejected, flag (rejected only)}.
+# accepted: the reconcile must succeed with the args unchanged, TLS serving
+#           kept, the scheme flag dropped and a MetricsSchemeNotApplied event.
+# rejected: the reconcile must fail with a SchedulerReconcileError naming flag,
+#           and no scheduler Deployment.
+# Adds _sfc_seen[sfc.id]: {created, events}.
+
+- name: "{{ _chk_label }} [{{ sfc.id }}] | run scenario"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/scheduler_scenario.yml"
+  vars:
+    ss: {id: "{{ sfc.id }}", name: "{{ sfc.name }}", args: "{{ sfc.args }}", expect_event: "{{ sfc.kind == 'accepted' }}"}
+
+- name: "{{ _chk_label }} [{{ sfc.id }}] | record results"
+  vars:
+    _j: "{{ _ss.j }}"
+    _created: "{{ _ss.outcome == 'created' }}"
+    _tls: "{{ _ls_tls.enabled | default(false) | bool }}"
+    _file: "{{ sfc.id }}/scheduler.txt"
+    _blocked: "blocked: no scheduler Deployment ({{ _ss.outcome }}): {{ _ss.reason }}"
+    _tls_off: "blocked: TLS is off (-e ls_enable_tls=false), so the preset adds no scheme flag (see tls-setting.txt)"
+    _panic_row:
+      check: "{{ sfc.id }}: no controller panic for the LLMInferenceService"
+      result: "{{ 'PASS' if _ss.panics | length == 0 else 'FAIL' }}"
+      detail: "{{ 'none in the controller log' if _ss.panics | length == 0 else _ss.panics[0] }}"
+      evidence: "{{ sfc.id }}/controller-panics-this-scenario-summary.txt"
+    _accepted_rows:
+      - check: "{{ sfc.id }}: the scheduler Deployment is rendered (no scheduler reconcile error)"
+        result: "{{ 'PASS' if _created | bool else 'FAIL' }}"
+        detail: "{{ 'created' if _created | bool else (_ss.outcome ~ ': ' ~ _ss.reason) }}"
+        evidence: "{{ _file if _created | bool else _ss.reason_evidence }}"
+      - check: "{{ sfc.id }}: the scheduler gets the template's args unchanged (no --config-text added)"
+        result: "{{ 'PASS' if _created | bool and _j.args == sfc.args else 'FAIL' }}"
+        detail: >-
+          {{ _blocked if not _created | bool
+             else ('args ' ~ (_j.args | to_json)) if _j.args == sfc.args
+             else ('args ' ~ (_j.args | to_json | truncate(300)) ~ ', template had ' ~ (sfc.args | to_json)) }}
+        evidence: "{{ _file if _created | bool else _ss.reason_evidence }}"
+      - check: "{{ sfc.id }}: --secure-serving=true kept and no --model-server-metrics-scheme on the command line"
+        result: "{{ 'PASS' if _created | bool and _tls | bool and _j.secure_serving and _j.metrics_flags | length == 0 else 'FAIL' }}"
+        detail: >-
+          {{ _blocked if not _created | bool
+             else _tls_off if not _tls | bool
+             else ('--secure-serving=true ' ~ ('present' if _j.secure_serving else 'missing')
+                   ~ '; metrics flags left: ' ~ (_j.metrics_flags | join(' ') or 'none')) }}
+        evidence: "{{ _file if _created | bool else _ss.reason_evidence }}"
+      - check: "{{ sfc.id }}: a Warning event MetricsSchemeNotApplied says the scheme was dropped"
+        result: "{{ 'PASS' if _created | bool and _tls | bool and _j.events > 0 else 'FAIL' }}"
+        detail: >-
+          {{ _blocked if not _created | bool
+             else _tls_off if not _tls | bool
+             else (_j.events ~ ' event(s): ' ~ _j.event_message) if _j.events > 0
+             else ('no MetricsSchemeNotApplied event within ' ~ ls_scheduler_event_wait ~ 's after the Deployment appeared') }}
+        evidence: "{{ _file if _created | bool else _ss.reason_evidence }}"
+    _rejected_ok: "{{ _ss.outcome == 'error' and sfc.flag in (_j.scheduler.message | default('')) and not _j.deployment | default(false) }}"
+    _rejected_rows:
+      - check: "{{ sfc.id }}: SchedulerReconcileError naming {{ sfc.flag }}, no scheduler Deployment"
+        result: "{{ 'PASS' if _rejected_ok | bool else 'FAIL' }}"
+        detail: >-
+          {{ ('SchedulerWorkloadReady=False ' ~ _j.scheduler.reason ~ ': ' ~ _j.scheduler.message) if _rejected_ok | bool
+             else ('accepted: a scheduler Deployment was rendered with args ' ~ (_j.args | default([]) | to_json | truncate(200))
+                   ~ '; metrics flags left: ' ~ (_j.metrics_flags | default([]) | join(' ') or 'none')) if _created | bool
+             else ('SchedulerReconcileError without ' ~ sfc.flag ~ ': ' ~ _j.scheduler.message | default('')) if _ss.outcome == 'error'
+             else (_ss.outcome ~ ': ' ~ _ss.reason) }}
+        evidence: "{{ _file if _ss.outcome in ['created', 'error', 'timeout'] else _ss.reason_evidence }}"
+  ansible.builtin.set_fact:
+    _sfc_seen: "{{ _sfc_seen | combine({sfc.id: {'created': _created | bool, 'events': _j.events | default(0) | int}}) }}"
+    _chk_results: "{{ _chk_results + [_panic_row] + (_accepted_rows if sfc.kind == 'accepted' else _rejected_rows) }}"
