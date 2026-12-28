@@ -3,7 +3,9 @@
    Optional ls_sc.scheduler {args}: adds a managed scheduler whose main
    container gets those args (the preset's command is kept), running the small
    ls_image instead of the endpoint picker: only the rendered Deployment is
-   judged, the scheduler is never expected to run. #}
+   judged, the scheduler is never expected to run.
+   Optional ls_sc.base_refs: names of LLMInferenceServiceConfigs in the test
+   namespace listed in spec.baseRefs. #}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -23,6 +25,12 @@ metadata:
   labels:
     app.kubernetes.io/managed-by: kserve-pr-tester
 spec:
+{% if ls_sc.base_refs | default([]) | length > 0 %}
+  baseRefs:
+{% for b in ls_sc.base_refs %}
+    - name: {{ b | to_json }}
+{% endfor %}
+{% endif %}
   model:
     uri: "{{ ls_model_uri }}"
     name: "{{ ls_model_name }}"

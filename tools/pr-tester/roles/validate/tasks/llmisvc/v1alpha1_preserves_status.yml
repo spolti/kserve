@@ -1,0 +1,388 @@
+---
+# Behavior: an LLMInferenceService and an LLMInferenceServiceConfig keep the
+# status the llmisvc controller writes (status.workloads, status.appliedConfigs,
+# status.router.scheduler.features; the config's status.referencedBy) when they
+# are read or written through the v1alpha1 API version:
+#   - a v1alpha1 read shows the same values as a v1alpha2 read;
+#   - a label edit and a status write through v1alpha1 never store a version
+#     without them. The API server runs an update on the object converted to
+#     the request's version, so a lossy conversion drops the fields from
+#     storage until the controller writes them back; a watch on v1alpha2
+#     records every stored version and catches that.
+# Not covered: routing-group status and the peer HTTPRoute (needs route groups
+# and a gateway), and the refresh of conversions cached before an upgrade.
+
+- name: v1alpha1 preserves status | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: v1alpha1 preserves status
+    chk_controller: llmisvc-controller-manager
+
+- name: v1alpha1 preserves status | initialize
+  ansible.builtin.set_fact:
+    _cv_svc: ls-conv
+    _cv_cfg: ls-conv-base
+    _cv_label: pr-tester-written-through
+    _cv_url: "https://written-through-v1alpha1.invalid"
+    _cv_paths: [status/workloads, status/appliedConfigs, status/router/scheduler/features]
+
+# The v1alpha1 schema decides which status fields the API server keeps for
+# that version: an install that left an older CRD in place prunes them.
+- name: v1alpha1 preserves status | precheck the installed CRDs against the tree
+  ansible.builtin.shell: |
+    d={{ _chk_dir | quote }}
+    : > "$d/crd-compare.txt"
+    for crd in llminferenceservices llminferenceserviceconfigs; do
+      src={{ (source_dir | default('') ~ '/config/crd/full/llmisvc') | quote }}/serving.kserve.io_$crd.yaml
+      kubectl get crd "$crd.serving.kserve.io" -o json > "$d/crd-$crd-installed.json" 2>&1 || true
+      if [ -f "$src" ]; then
+        kubectl create --dry-run=client -o json -f "$src" > "$d/crd-$crd-tree.json" 2>&1 || true
+      else
+        echo "not in the tree: $src" > "$d/crd-$crd-tree.json"
+      fi
+      r=$(python3 -I {{ (role_path ~ '/files/llmisvc_conversion_judge.py') | quote }} crd \
+            "$d/crd-$crd-installed.json" "$d/crd-$crd-tree.json")
+      printf '%s: %s\n' "$crd" "$r" >> "$d/crd-compare.txt"
+      echo "$crd $r"
+    done
+  register: _cv_crd
+  changed_when: false
+  failed_when: false
+
+- name: v1alpha1 preserves status | record the CRD precheck
+  vars:
+    _rows: "{{ _cv_crd.stdout_lines | default([]) | map('regex_replace', '^\\S+ ', '') | map('from_json') | list }}"
+    _names: "{{ _cv_crd.stdout_lines | default([]) | map('regex_replace', ' .*$', '') | list }}"
+  ansible.builtin.set_fact:
+    _cv_crd_ok: "{{ _rows | length == 2 and _rows | selectattr('same') | list | length == 2 }}"
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'precheck: the installed LLMInferenceService and LLMInferenceServiceConfig CRDs have the v1alpha1 status schema of the tree under test',
+           'result': 'PASS' if _rows | length == 2 and _rows | selectattr('same') | list | length == 2 else 'FAIL',
+           'detail': (_names | zip(_rows | map(attribute='detail')) | map('join', ': ') | join('; '))
+                     if _rows | length > 0 else 'comparison did not run: ' ~ (_cv_crd.stderr | default('') | truncate(200)),
+           'evidence': 'crd-compare.txt'
+         }] }}
+
+# --- setup: a config, and a service with a managed scheduler that uses it ---
+- name: v1alpha1 preserves status [setup] | start evidence
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: v1alpha1 preserves status [setup]
+    ev_dir: "{{ _chk_dir }}/setup"
+
+- name: v1alpha1 preserves status [setup] | run setup
+  vars:
+    ls_sc: >-
+      {{ {'name': _cv_svc, 'env': [], 'base_refs': [_cv_cfg]}
+         | combine({'scheduler': {'args': []}} if ls_conversion_scheduler | bool else {}) }}
+  block:
+    - name: v1alpha1 preserves status [setup] | write input manifest
+      ansible.builtin.copy:
+        content: |
+          apiVersion: serving.kserve.io/v1alpha2
+          kind: LLMInferenceServiceConfig
+          metadata:
+            name: {{ _cv_cfg }}
+            namespace: {{ test_namespace }}
+            labels:
+              app.kubernetes.io/managed-by: kserve-pr-tester
+          spec: {}
+          ---
+          {{ lookup('template', 'llmisvc-stub.yml.j2') }}
+        dest: "{{ _ev_dir }}/input-llmisvc.yaml"
+        mode: "0644"
+
+    - name: v1alpha1 preserves status [setup] | apply
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl apply -f input-llmisvc.yaml > apply-output.txt 2> admission-stderr.txt
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _cv_adm
+      changed_when: true
+      failed_when: false
+
+    - name: v1alpha1 preserves status [setup] | wait for status.workloads and status.referencedBy
+      ansible.builtin.shell: |
+        ns={{ test_namespace | quote }}
+        w=$(kubectl get llminferenceservices.v1alpha2.serving.kserve.io {{ _cv_svc }} -n "$ns" \
+              -o jsonpath='{.status.workloads.primary.name}' 2>/dev/null)
+        r=$(kubectl get llminferenceserviceconfigs.v1alpha2.serving.kserve.io {{ _cv_cfg }} -n "$ns" \
+              -o jsonpath='{.status.referencedBy[*].name}' 2>/dev/null)
+        echo "workloads=${w:-none} referencedBy=${r:-none}"
+      register: _cv_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (ls_conversion_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: "'workloads=none' not in _cv_wait.stdout and 'referencedBy=none' not in _cv_wait.stdout"
+      ignore_errors: true
+      when: _cv_adm.rc == 0
+  always:
+    - name: v1alpha1 preserves status [setup] | collect evidence
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: v1alpha1 preserves status [setup]
+        ev_objects:
+          - "llminferenceservice/{{ _cv_svc }}"
+          - "llminferenceserviceconfig/{{ _cv_cfg }}"
+        ev_match: ["{{ _cv_svc }}", "{{ _cv_cfg }}"]
+
+- name: v1alpha1 preserves status [setup] | read the setup state
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/setup') | quote }}
+    ns={{ test_namespace | quote }}
+    kubectl get llminferenceservices.v1alpha2.serving.kserve.io {{ _cv_svc }} -n "$ns" \
+      -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}' > "$d/conditions.txt" 2>&1
+    {
+      echo "{{ _cv_wait.stdout | default('not waited: the apply failed') }}"
+      echo "LLMInferenceService conditions:"; sed 's/^/  /' "$d/conditions.txt"
+    } > "$d/setup.txt"
+    grep -m1 '=False' "$d/conditions.txt" || head -1 "$d/conditions.txt"
+  register: _cv_cond
+  changed_when: false
+  failed_when: false
+
+- name: v1alpha1 preserves status [setup] | record the setup results
+  vars:
+    _applied: "{{ (_cv_adm.rc | default(1)) == 0 }}"
+    _out: "{{ _cv_wait.stdout | default('') }}"
+  ansible.builtin.set_fact:
+    _cv_svc_ok: "{{ _applied | bool and 'workloads=none' not in _out and _out | length > 0 }}"
+    _cv_cfg_ok: "{{ _applied | bool and 'referencedBy=none' not in _out and _out | length > 0 }}"
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'setup: the controller sets status.workloads on the LLMInferenceService (v1alpha2)',
+            'result': 'PASS' if _applied | bool and 'workloads=none' not in _out and _out | length > 0 else 'FAIL',
+            'detail': ('rejected at admission: ' ~ (_cv_adm.stderr | default('') | regex_replace('\s+', ' ') | truncate(300))) if not _applied | bool
+                      else ('status.workloads.primary: ' ~ (_out | regex_search('workloads=\S+') | replace('workloads=', '')))
+                      if 'workloads=none' not in _out
+                      else ('no status.workloads after ' ~ ls_conversion_timeout ~ 's; ' ~ (_cv_cond.stdout | default('no status', true) | trim)),
+            'evidence': 'setup/setup.txt'},
+           {'check': "setup: the controller lists the LLMInferenceService in the config's status.referencedBy (v1alpha2)",
+            'result': 'PASS' if _applied | bool and 'referencedBy=none' not in _out and _out | length > 0 else 'FAIL',
+            'detail': ('blocked: the manifests were rejected at admission (see setup/admission-stderr.txt)') if not _applied | bool
+                      else ('status.referencedBy: ' ~ (_out | regex_search('referencedBy=.*$') | replace('referencedBy=', '')))
+                      if 'referencedBy=none' not in _out
+                      else ('no status.referencedBy on ' ~ _cv_cfg ~ ' after ' ~ ls_conversion_timeout ~ 's'),
+            'evidence': 'setup/setup.txt'}
+         ] }}
+
+# --- v1alpha1-read: the same object through both versions ---
+# readyReplicas can change between two reads: retry until they agree.
+- name: v1alpha1 preserves status [v1alpha1-read] | read through v1alpha2 and v1alpha1
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/v1alpha1-read') | quote }}
+    ns={{ test_namespace | quote }}
+    mkdir -p "$d"
+    for _ in 1 2 3 4 5; do
+      kubectl get llminferenceservices.v1alpha2.serving.kserve.io {{ _cv_svc }} -n "$ns" -o json > "$d/llmisvc-v1alpha2.json" 2>&1
+      kubectl get llminferenceservices.v1alpha1.serving.kserve.io {{ _cv_svc }} -n "$ns" -o json > "$d/llmisvc-v1alpha1.json" 2>&1
+      kubectl get llminferenceserviceconfigs.v1alpha2.serving.kserve.io {{ _cv_cfg }} -n "$ns" -o json > "$d/config-v1alpha2.json" 2>&1
+      kubectl get llminferenceserviceconfigs.v1alpha1.serving.kserve.io {{ _cv_cfg }} -n "$ns" -o json > "$d/config-v1alpha1.json" 2>&1
+      j={{ (role_path ~ '/files/llmisvc_conversion_judge.py') | quote }}
+      s=$(python3 -I "$j" compare "$d/llmisvc-v1alpha2.json" "$d/llmisvc-v1alpha1.json" {{ _cv_paths | map('quote') | join(' ') }})
+      c=$(python3 -I "$j" compare "$d/config-v1alpha2.json" "$d/config-v1alpha1.json" status/referencedBy)
+      case "$s$c" in *'"equal": false'*) sleep 2 ;; *) break ;; esac
+    done
+    echo "$s" > "$d/llmisvc-compare.json"
+    echo "$c" > "$d/config-compare.json"
+    echo "{\"svc\": $s, \"cfg\": $c}"
+  args:
+    executable: /bin/bash
+  register: _cv_read
+  changed_when: false
+  failed_when: false
+  when: _cv_svc_ok | bool or _cv_cfg_ok | bool
+
+- name: v1alpha1 preserves status [v1alpha1-read] | keep the comparison
+  ansible.builtin.set_fact:
+    _cv_cmp: "{{ (_cv_read.stdout | default('{}', true)) | from_json if (_cv_svc_ok | bool or _cv_cfg_ok | bool) else {} }}"
+
+- name: v1alpha1 preserves status [v1alpha1-read] | write read.txt
+  when: _cv_cmp.svc is defined
+  ansible.builtin.copy:
+    dest: "{{ _chk_dir }}/v1alpha1-read/read.txt"
+    mode: "0644"
+    content: |
+      The same objects read through v1alpha2 and v1alpha1 (raw reads beside this file).
+      {% for r in _cv_cmp.svc.paths + _cv_cmp.cfg.paths %}
+
+      {{ r.path }}: {{ 'equal' if r.equal else 'DIFFERENT' }}
+        v1alpha2: {{ r.v1alpha2 | to_json }}
+        v1alpha1: {{ r.v1alpha1 | to_json }}
+      {% endfor %}
+
+- name: v1alpha1 preserves status [v1alpha1-read] | record the read results
+  vars:
+    _rows: "{{ (_cv_cmp.svc.paths | default([])) + (_cv_cmp.cfg.paths | default([])) }}"
+    _titles:
+      status/workloads: [svc, "a v1alpha1 read shows the LLMInferenceService's status.workloads"]
+      status/appliedConfigs: [svc, "a v1alpha1 read shows the LLMInferenceService's status.appliedConfigs"]
+      status/router/scheduler/features: [svc, "a v1alpha1 read shows the LLMInferenceService's status.router.scheduler.features"]
+      status/referencedBy: [cfg, "a v1alpha1 read shows the config's status.referencedBy"]
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'v1alpha1-read: ' ~ _titles[item][1],
+           'result': 'FAIL' if not (_cv_svc_ok if _titles[item][0] == 'svc' else _cv_cfg_ok) | bool
+                     else 'SKIP' if not (_rows | selectattr('path', 'equalto', item) | map(attribute='in_v1alpha2') | first | default(false))
+                     else 'PASS' if (_rows | selectattr('path', 'equalto', item) | map(attribute='equal') | first | default(false))
+                     else 'FAIL',
+           'detail': ('blocked: the controller set no ' ~ ('status.workloads' if _titles[item][0] == 'svc' else 'status.referencedBy')
+                      ~ ' to compare (see setup/setup.txt)') if not (_cv_svc_ok if _titles[item][0] == 'svc' else _cv_cfg_ok) | bool
+                     else ('not applicable: the controller set no ' ~ (item | replace('/', '.')) ~ ' in v1alpha2 on this cluster')
+                       if not (_rows | selectattr('path', 'equalto', item) | map(attribute='in_v1alpha2') | first | default(false))
+                     else ('same in both versions: ' ~ (_rows | selectattr('path', 'equalto', item) | map(attribute='v1alpha1') | first | to_json | truncate(200)))
+                       if (_rows | selectattr('path', 'equalto', item) | map(attribute='equal') | first | default(false))
+                     else ('v1alpha1 shows ' ~ (_rows | selectattr('path', 'equalto', item) | map(attribute='v1alpha1') | first | to_json | truncate(150))
+                           ~ ', v1alpha2 ' ~ (_rows | selectattr('path', 'equalto', item) | map(attribute='v1alpha2') | first | to_json | truncate(150))),
+           'evidence': 'v1alpha1-read/read.txt' if _cv_cmp.svc is defined else 'setup/setup.txt'
+         }] }}
+  loop: [status/workloads, status/appliedConfigs, status/router/scheduler/features, status/referencedBy]
+
+# --- writes through v1alpha1, watched on v1alpha2 ---
+- name: v1alpha1 preserves status | writes on the LLMInferenceService
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/conversion_watched_write.yml"
+  loop:
+    - id: v1alpha1-label-edit
+      check: a label edit through v1alpha1 never stores the LLMInferenceService without status.workloads
+      resource: llminferenceservices
+      name: "{{ _cv_svc }}"
+      path: status/workloads/primary
+      marker_path: "metadata/labels/{{ _cv_label }}"
+      marker_value: v1alpha1
+      write: [kubectl, label, "llminferenceservices.v1alpha1.serving.kserve.io/{{ _cv_svc }}", -n, "{{ test_namespace }}",
+              "{{ _cv_label }}=v1alpha1", --overwrite]
+    - id: v1alpha1-status-write
+      check: a status write through v1alpha1 never stores the LLMInferenceService without status.workloads
+      resource: llminferenceservices
+      name: "{{ _cv_svc }}"
+      path: status/workloads/primary
+      marker_path: status/url
+      marker_value: "{{ _cv_url }}"
+      write: [kubectl, patch, "llminferenceservices.v1alpha1.serving.kserve.io/{{ _cv_svc }}", -n, "{{ test_namespace }}",
+              --subresource=status, --type=merge, -p, "{{ {'status': {'url': _cv_url}} | to_json }}"]
+  loop_control:
+    loop_var: cw
+    label: "{{ cw.id }}"
+  when: _cv_svc_ok | bool
+
+- name: v1alpha1 preserves status | write on the LLMInferenceServiceConfig
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/llmisvc/conversion_watched_write.yml"
+  loop:
+    - id: config-v1alpha1-label-edit
+      check: a label edit through v1alpha1 never stores the config without status.referencedBy
+      resource: llminferenceserviceconfigs
+      name: "{{ _cv_cfg }}"
+      path: status/referencedBy
+      marker_path: "metadata/labels/{{ _cv_label }}"
+      marker_value: v1alpha1
+      write: [kubectl, label, "llminferenceserviceconfigs.v1alpha1.serving.kserve.io/{{ _cv_cfg }}", -n, "{{ test_namespace }}",
+              "{{ _cv_label }}=v1alpha1", --overwrite]
+  loop_control:
+    loop_var: cw
+    label: "{{ cw.id }}"
+  when: _cv_cfg_ok | bool
+
+- name: v1alpha1 preserves status | state why the writes did not run
+  ansible.builtin.copy:
+    dest: "{{ _chk_dir }}/{{ item.id }}/watch.txt"
+    mode: "0644"
+    content: |
+      Not run: {{ item.why }} (see setup/setup.txt).
+  loop: >-
+    {{ ([] if _cv_svc_ok | bool else
+        [{'id': 'v1alpha1-label-edit', 'why': 'the LLMInferenceService never got status.workloads'},
+         {'id': 'v1alpha1-status-write', 'why': 'the LLMInferenceService never got status.workloads'}])
+       + ([] if _cv_cfg_ok | bool else
+        [{'id': 'config-v1alpha1-label-edit', 'why': 'the config never got status.referencedBy'}]) }}
+  loop_control:
+    label: "{{ item.id }}"
+
+- name: v1alpha1 preserves status | record the writes that could not run
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results
+         + ([] if _cv_svc_ok | bool else [
+             {'check': 'v1alpha1-label-edit: a label edit through v1alpha1 never stores the LLMInferenceService without status.workloads',
+              'result': 'FAIL', 'detail': 'blocked: the controller set no status.workloads (see setup/setup.txt)',
+              'evidence': 'v1alpha1-label-edit/watch.txt'},
+             {'check': 'v1alpha1-status-write: a status write through v1alpha1 never stores the LLMInferenceService without status.workloads',
+              'result': 'FAIL', 'detail': 'blocked: the controller set no status.workloads (see setup/setup.txt)',
+              'evidence': 'v1alpha1-status-write/watch.txt'}])
+         + ([] if _cv_cfg_ok | bool else [
+             {'check': 'config-v1alpha1-label-edit: a label edit through v1alpha1 never stores the config without status.referencedBy',
+              'result': 'FAIL', 'detail': 'blocked: the controller set no status.referencedBy (see setup/setup.txt)',
+              'evidence': 'config-v1alpha1-label-edit/watch.txt'}]) }}
+
+# A CRD that is not the tree's prunes v1alpha1 fields: the v1alpha1 results
+# would then describe that CRD, so the precheck is their one root cause.
+- name: v1alpha1 preserves status | mark results that depend on the CRD
+  ansible.builtin.set_fact:
+    _cv_marked: >-
+      {{ _cv_marked | default([]) + [
+           item | combine({'result': 'FAIL',
+                           'detail': "blocked: the installed CRDs are not the tree's (see crd-compare.txt); observed: " ~ item.detail})
+           if item.check is match('(v1alpha1-|config-v1alpha1-)') and item.result != 'SKIP' else item] }}
+  loop: "{{ _chk_results }}"
+  loop_control:
+    label: "{{ item.check }}"
+  when: not _cv_crd_ok | bool
+
+- name: v1alpha1 preserves status | keep the marked results
+  ansible.builtin.set_fact:
+    _chk_results: "{{ _cv_marked }}"
+  when: not _cv_crd_ok | bool
+
+- name: v1alpha1 preserves status | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    cp_cleanup: "{{ ls_cleanup }}"
+    # The service first: the config's finalizer holds it while it is referenced.
+    chk_objects:
+      - "llminferenceservice/{{ _cv_svc }}"
+      - "llminferenceserviceconfig/{{ _cv_cfg }}"
+      - configmap/ls-stub-vllm
+    chk_intro: >-
+      The llmisvc controller writes status.workloads, status.appliedConfigs and
+      status.router.scheduler.features on an LLMInferenceService, and
+      status.referencedBy on an LLMInferenceServiceConfig. Clients of the
+      v1alpha1 API version must see the same values, and a write through
+      v1alpha1 (a label edit, a status write) must not drop them: the API
+      server runs the update on the object converted to v1alpha1, so a lossy
+      conversion stores a version without them until the controller writes
+      them back. A watch on v1alpha2 records every stored version during each
+      write (watch.txt). The precheck compares the installed CRDs' v1alpha1
+      status schema with the tree's, since that schema decides which fields
+      v1alpha1 keeps. Not covered: routing-group status and the peer
+      HTTPRoute (needs route groups and a gateway), and conversions cached
+      before an upgrade.
+    chk_scenarios:
+      - id: setup
+        title: a config, and a service with a managed scheduler that uses it
+        shape: "LLMInferenceServiceConfig `{{ _cv_cfg }}` (empty spec); LLMInferenceService `{{ _cv_svc }}` with `baseRefs: [{{ _cv_cfg }}]`{{ ' and a managed scheduler' if ls_conversion_scheduler | bool else '' }}"
+        expect: "status.workloads.primary on the service and status.referencedBy on the config, in v1alpha2"
+        files: [setup.txt]
+      - id: v1alpha1-read
+        title: the same objects read through v1alpha2 and v1alpha1
+        shape: "`kubectl get <kind>.v1alpha1.serving.kserve.io` beside `<kind>.v1alpha2`"
+        expect: "status.workloads, status.appliedConfigs, status.router.scheduler.features and the config's status.referencedBy are the same"
+        files: [read.txt]
+      - id: v1alpha1-label-edit
+        title: label edit on the service through v1alpha1
+        shape: "`kubectl label llminferenceservices.v1alpha1... {{ _cv_label }}=v1alpha1`, watched on v1alpha2"
+        expect: "every stored version has status.workloads.primary; the label lands"
+        files: [watch.txt]
+      - id: v1alpha1-status-write
+        title: status write on the service through v1alpha1
+        shape: "`kubectl patch llminferenceservices.v1alpha1... --subresource=status` setting status.url, watched on v1alpha2"
+        expect: "every stored version has status.workloads.primary; the status write lands"
+        files: [watch.txt]
+      - id: config-v1alpha1-label-edit
+        title: label edit on the config through v1alpha1
+        shape: "`kubectl label llminferenceserviceconfigs.v1alpha1... {{ _cv_label }}=v1alpha1`, watched on v1alpha2"
+        expect: "every stored version has status.referencedBy; the label lands"
+        files: [watch.txt]

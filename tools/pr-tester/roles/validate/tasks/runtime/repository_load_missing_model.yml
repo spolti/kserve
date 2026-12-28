@@ -1,0 +1,139 @@
+---
+# Behavior: when a model's files are missing, the model repository load
+# endpoint (POST /v2/repository/models/<name>/load) answers 503 ModelNotReady
+# with an error that names ModelMissingError and the path, whether the
+# runtime raised ModelMissingError with a str or with a pathlib.Path (the
+# sklearn and xgboost runtimes use pathlib.Path); str() of the error is the
+# path. A str() that fails turns the answer into a 500.
+#
+# Runs like sync-predict-slow-warning: inside the kserve-container of one
+# deployed predictor per runtime image, a separate Python process builds the
+# SDK's v2 endpoints with the model server's exception handlers and calls the
+# load endpoint in-process (files/repository_load_probe.py). The running
+# server is not touched and nothing is created in the cluster. rt_sdk_source
+# picks the SDK under test (tree by default).
+
+- name: Repository load of a missing model | initialize
+  ansible.builtin.set_fact:
+    _chk_dir: "{{ suite_check_dir }}"
+    _chk_results: []
+    _rt_scenarios: []
+    _rt_sdk_dir: "/tmp/kserve-pr-tester-sdk-{{ pr_image_tag | default('local') }}-{{ now(utc=true).strftime('%s') }}"
+
+- name: Repository load of a missing model | record the SDK under test
+  ansible.builtin.shell: |
+    f={{ (_chk_dir ~ '/sdk-under-test.txt') | quote }}
+    if [ {{ rt_sdk_source | quote }} = image ]; then
+      echo "SDK under test: the kserve package installed in each runtime image" > "$f"
+      exit 0
+    fi
+    src={{ (source_dir | default('') ~ '/python/kserve/kserve') | quote }}
+    if [ ! -f "$src/errors.py" ]; then
+      echo "SDK under test: not found: $src/errors.py (source_dir is not a KServe tree)" > "$f"
+      echo missing; exit 0
+    fi
+    { echo "SDK under test: $src, copied into each probed pod at {{ _rt_sdk_dir }}"
+      echo "tree commit: $(git -C {{ source_dir | quote }} rev-parse --short HEAD 2>/dev/null || echo unknown)"
+    } > "$f"
+    echo ok
+  register: _rt_sdk
+  changed_when: false
+
+- name: Repository load of a missing model | record the SDK precheck
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'precheck: the SDK under test is available',
+           'result': 'FAIL' if _rt_sdk.stdout == 'missing' else 'PASS',
+           'detail': lookup('file', _chk_dir ~ '/sdk-under-test.txt').splitlines()[0],
+           'evidence': 'sdk-under-test.txt'
+         }] }}
+
+- name: Repository load of a missing model | pick InferenceServices to probe
+  when: _rt_sdk.stdout != 'missing'
+  ansible.builtin.shell: |
+    set -o pipefail
+    d={{ _chk_dir | quote }}
+    kubectl get inferenceservices -n {{ test_namespace }} -o json > "$d/isvcs.json" 2> "$d/targets-stderr.txt"
+    kubectl get pods -n {{ test_namespace }} -l serving.kserve.io/inferenceservice -o json > "$d/pods.json" 2>> "$d/targets-stderr.txt"
+    python3 -I {{ (role_path ~ '/files/runtime_targets.py') | quote }} "$d/isvcs.json" "$d/pods.json" \
+      {{ (rt_isvcs | join(',')) | quote }} {{ rt_max_isvcs | int }} | tee "$d/targets.json"
+  args:
+    executable: /bin/bash
+  register: _rt_targets_cmd
+  changed_when: false
+
+- name: Repository load of a missing model | write the target list
+  when: _rt_sdk.stdout != 'missing'
+  vars:
+    _t: "{{ _rt_targets_cmd.stdout | from_json }}"
+  ansible.builtin.copy:
+    dest: "{{ _chk_dir }}/targets.txt"
+    mode: "0644"
+    content: |
+      Probed (one InferenceService per runtime image):
+      {% for t in _t.targets %}
+        {{ t.isvc }}  pod {{ t.pod }}  image {{ t.image }}
+      {% else %}
+        none
+      {% endfor %}
+      Not probed:
+      {% for s in _t.skipped %}
+        {{ s.isvc }}: {{ s.reason }}
+      {% else %}
+        none
+      {% endfor %}
+
+- name: Repository load of a missing model | keep the targets
+  when: _rt_sdk.stdout != 'missing'
+  ansible.builtin.set_fact:
+    _rt_targets: "{{ (_rt_targets_cmd.stdout | from_json).targets }}"
+
+- name: Repository load of a missing model | nothing to probe
+  when: _rt_sdk.stdout != 'missing' and _rt_targets | length == 0
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'a deployed InferenceService to probe', 'result': 'SKIP',
+           'detail': 'no Ready InferenceService with a Running predictor pod in '
+                     ~ test_namespace ~ (' among ' ~ (rt_isvcs | join(', ')) if rt_isvcs | length > 0 else '')
+                     ~ ' (see targets.txt)',
+           'evidence': 'targets.txt'
+         }] }}
+
+- name: Repository load of a missing model | probe each runtime
+  when: _rt_sdk.stdout != 'missing'
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/runtime/repository_load_missing_model_target.yml"
+  loop: "{{ _rt_targets | default([]) }}"
+  loop_control:
+    loop_var: rt_target
+    label: "{{ rt_target.isvc }}"
+
+- name: Repository load of a missing model | write summary.md
+  ansible.builtin.copy:
+    content: "{{ lookup('template', 'runtime-check-summary.md.j2') }}"
+    dest: "{{ _chk_dir }}/summary.md"
+    mode: "0644"
+  vars:
+    _chk_title: "{{ suite_check.title }}"
+    _chk_intro: >-
+      When a model's files are missing, runtimes raise ModelMissingError, often
+      with a pathlib.Path. The model repository load endpoint
+      (POST /v2/repository/models/<name>/load) must turn that into a 503
+      ModelNotReady whose error names ModelMissingError and the path, and
+      str() of the error must be the path; a str() that fails turns the answer
+      into a 500. The probe runs in a separate Python process inside the
+      kserve-container of a deployed predictor, one per runtime image, and
+      calls the SDK's v2 endpoints in-process; the running server is not
+      touched. The sklearn scenario uses the sklearn runtime's own repository
+      on an empty model directory and runs only where sklearnserver is
+      installed.
+
+- name: Repository load of a missing model | hand results to the suite
+  ansible.builtin.set_fact:
+    _suite_results: >-
+      {{ _suite_results + [item | combine({'group': suite_check.id,
+                                           'evidence': suite_check.id ~ '/' ~ item.evidence})] }}
+  loop: "{{ _chk_results }}"
+  loop_control:
+    label: "{{ item.check }}"

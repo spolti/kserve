@@ -1,0 +1,51 @@
+---
+# Makes the kserve controller reconcile one InferenceService and proves it did
+# (hpa_unchanged.yml). The controller does not watch HPAs, so an edit to the
+# HPA alone starts no reconcile; an annotation on the InferenceService does
+# (the InferenceService watch has no filter). The proof is the controller's
+# "Reconciling inference service" log line naming it after the nudge.
+#
+# Expects nudge: {dir (evidence directory), value}, _hu_isvc, and the
+# ev_controller_* facts of predictor/frame_begin.yml.
+# Writes <dir>/nudge.txt and <dir>/controller-after-nudge.log.
+# Sets _hu_nudged (bool).
+
+- name: "{{ _chk_label }} | nudge {{ _hu_isvc }} ({{ nudge.value }})"
+  ansible.builtin.shell: |
+    d={{ nudge.dir | quote }}
+    mkdir -p "$d"
+    since=$(date -u -d "-{{ evidence_clock_skew | int }} seconds" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
+            || date -u -v-{{ evidence_clock_skew | int }}S +%Y-%m-%dT%H:%M:%SZ)
+    kubectl annotate inferenceservice {{ _hu_isvc | quote }} -n {{ test_namespace | quote }} \
+      kserve-pr-tester/nudge={{ nudge.value | quote }} --overwrite > "$d/nudge.txt" 2>&1
+    seen=no
+    for _ in $(seq 1 {{ (cp_hpa_reconcile_wait | int / 2) | round(0, 'ceil') | int }}); do
+      kubectl logs -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+        -c {{ ev_controller_container | quote }} --tail=-1 --since-time="$since" > "$d/controller-after-nudge.log" 2>&1
+      if grep 'Reconciling inference service' "$d/controller-after-nudge.log" | grep -q {{ _hu_isvc | quote }}; then
+        seen=yes; break
+      fi
+      sleep 2
+    done
+    # Let that reconcile finish its HPA step before the HPA is read.
+    sleep {{ cp_hpa_settle | int }}
+    kubectl logs -n {{ ev_controller_ns | quote }} -l {{ ev_controller_selector | quote }} \
+      -c {{ ev_controller_container | quote }} --tail=-1 --since-time="$since" > "$d/controller-after-nudge.log" 2>&1
+    {
+      echo "Annotated the InferenceService with kserve-pr-tester/nudge={{ nudge.value }} at $since (minus clock skew)."
+      echo "Reconcile of {{ _hu_isvc }} in the controller log afterwards: $seen"
+      echo "HPA reconciler lines afterwards (checkResult 1 = update, 2 = unchanged, 4 = delete):"
+      if grep -q 'HorizontalPodAutoscaler reconcile' "$d/controller-after-nudge.log"; then
+        grep 'HorizontalPodAutoscaler reconcile' "$d/controller-after-nudge.log" | sed 's/^/  /'
+      else
+        echo "  none"
+      fi
+    } >> "$d/nudge.txt"
+    echo "$seen"
+  register: _hu_nudge
+  changed_when: true
+  failed_when: false
+
+- name: "{{ _chk_label }} | keep the nudge result"
+  ansible.builtin.set_fact:
+    _hu_nudged: "{{ (_hu_nudge.stdout_lines | default(['no']) | last) == 'yes' }}"

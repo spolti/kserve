@@ -1,0 +1,99 @@
+---
+# One write through the v1alpha1 API version while a watch on v1alpha2 records
+# every stored version of the object (v1alpha1_preserves_status.yml). A lossy
+# conversion shows up as a stored version without the watched status field,
+# even when the controller writes it back right after.
+#
+# Expects cw: {id, check (result title), resource (plural, e.g.
+#              llminferenceservices), name, path (status field that must stay
+#              set, slash-separated), marker_path, marker_value (what the
+#              write sets), write (argv of the kubectl write, through v1alpha1)}
+# Writes <id>/watch.out, watch-stderr.txt, write-output.txt, watch-judge.json
+# and watch.txt into the check directory, and appends one result.
+
+- name: "{{ _chk_label }} [{{ cw.id }}] | create evidence directory"
+  ansible.builtin.file:
+    path: "{{ _chk_dir }}/{{ cw.id }}"
+    state: directory
+    mode: "0755"
+
+# An earlier write may have dropped the field; the controller writes it back.
+- name: "{{ _chk_label }} [{{ cw.id }}] | wait for {{ cw.path }} before the write"
+  ansible.builtin.command: >-
+    kubectl get {{ cw.resource }}.v1alpha2.serving.kserve.io {{ cw.name }} -n {{ test_namespace }}
+    -o jsonpath={{ ('{.' ~ (cw.path | replace('/', '.')) ~ '}') | quote }}
+  register: _cw_pre
+  changed_when: false
+  failed_when: false
+  retries: "{{ (ls_conversion_timeout | int / 5) | round(0, 'ceil') | int }}"
+  delay: 5
+  until: _cw_pre.stdout | trim | length > 0
+  ignore_errors: true
+
+- name: "{{ _chk_label }} [{{ cw.id }}] | write through v1alpha1 while watching v1alpha2"
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/' ~ cw.id) | quote }}
+    ns={{ test_namespace | quote }}
+    kubectl get {{ (cw.resource ~ '.v1alpha2.serving.kserve.io') | quote }} {{ cw.name | quote }} -n "$ns" \
+      --watch -o json > "$d/watch.out" 2> "$d/watch-stderr.txt" &
+    wpid=$!
+    # The watch prints the current object first: write only once it is there.
+    for _ in $(seq 1 30); do [ -s "$d/watch.out" ] && break; sleep 0.5; done
+    {{ cw.write | map('quote') | join(' ') }} > "$d/write-output.txt" 2>&1
+    rc=$?
+    # Leave the watch time to deliver the write and the controller's answer.
+    sleep {{ ls_conversion_watch_settle | int }}
+    kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
+    python3 -I {{ (role_path ~ '/files/llmisvc_conversion_judge.py') | quote }} watch "$d/watch.out" \
+      {{ cw.path | quote }} {{ cw.marker_path | quote }} {{ cw.marker_value | quote }} > "$d/watch-judge.json"
+    echo "{\"rc\": $rc}"
+  args:
+    executable: /bin/bash
+  register: _cw_run
+  changed_when: true
+  failed_when: false
+
+- name: "{{ _chk_label }} [{{ cw.id }}] | keep the judgement"
+  vars:
+    _rc: "{{ (_cw_run.stdout_lines | default(['{\"rc\": 1}']) | last | from_json).rc | default(1) }}"
+  ansible.builtin.set_fact:
+    _cw:
+      wrote: "{{ _rc | int == 0 }}"
+      write_error: "{{ lookup('file', _chk_dir ~ '/' ~ cw.id ~ '/write-output.txt', errors='ignore') | default('', true) | regex_replace('\\s+', ' ') | truncate(300) }}"
+      j: "{{ lookup('file', _chk_dir ~ '/' ~ cw.id ~ '/watch-judge.json', errors='ignore') | default('{\"events\": 0}', true) | from_json }}"
+
+- name: "{{ _chk_label }} [{{ cw.id }}] | write watch.txt"
+  ansible.builtin.copy:
+    dest: "{{ _chk_dir }}/{{ cw.id }}/watch.txt"
+    mode: "0644"
+    content: |
+      Write through v1alpha1: {{ cw.write | join(' ') }}
+      Exit: {{ 'ok' if _cw.wrote | bool else 'failed' }}; output: {{ _cw.write_error | default('', true) }}
+      Watched: {{ cw.resource }}.v1alpha2 {{ cw.name }}; {{ cw.path }} must stay set in every stored version.
+      Marker the write sets: {{ cw.marker_path }} = {{ cw.marker_value }} (first seen at rv {{ _cw.j.marker_rv | default('never', true) }})
+      Stored versions seen ({{ _cw.j.events | default(0) }}):
+      {% for l in _cw.j.lines | default([]) %}
+        {{ l }}
+      {% else %}
+        none (see watch-stderr.txt)
+      {% endfor %}
+
+- name: "{{ _chk_label }} [{{ cw.id }}] | record the result"
+  vars:
+    _j: "{{ _cw.j }}"
+    _field: "{{ cw.path | replace('/', '.') }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': cw.id ~ ': ' ~ cw.check,
+           'result': 'PASS' if _cw.wrote | bool and _j.marker_seen | default(false) and (_j.events | default(0) | int) > 0
+                               and (_j.missing | default(['?']) | length) == 0 else 'FAIL',
+           'detail': ('the write through v1alpha1 failed: ' ~ _cw.write_error) if not _cw.wrote | bool
+                     else ('the watch on v1alpha2 recorded nothing (see watch-stderr.txt)') if (_j.events | default(0) | int) == 0
+                     else (_field ~ ' was not set before the write, even after ' ~ ls_conversion_timeout ~ 's') if not _j.initial_has_path | default(false)
+                     else ('the write never showed up in the watch within ' ~ ls_conversion_watch_settle ~ 's') if not _j.marker_seen | default(false)
+                     else (_field ~ ' missing from stored version(s) rv ' ~ (_j.missing | join(', ')) ~ ' of ' ~ _j.events
+                           ~ ' seen; the write landed at rv ' ~ _j.marker_rv) if _j.missing | length > 0
+                     else (_j.events ~ ' stored versions seen, all with ' ~ _field ~ '; the write landed at rv ' ~ _j.marker_rv),
+           'evidence': cw.id ~ '/watch.txt'
+         }] }}

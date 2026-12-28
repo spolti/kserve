@@ -1,0 +1,338 @@
+---
+# Behavior: in Standard (RawDeployment) mode the kserve controller leaves an
+# InferenceService's HPA alone when nothing it manages changed, so labels and
+# annotations other clients add to the HPA survive a reconcile. The HPA it
+# sends always has spec.behavior, which the API server fills with defaults;
+# a comparison that ignores those defaults updates the HPA on every reconcile
+# and replaces its metadata with the controller's. Real changes still count:
+# a spec edit on the HPA is set back, a label added to the InferenceService
+# reaches the HPA, and the stop annotation deletes the HPA.
+#
+# One InferenceService with min 1 / max 3 replicas and the hpa autoscaler
+# class. The controller does not watch HPAs: each step makes it reconcile by
+# annotating the InferenceService, and the controller log proves the
+# reconcile ran (hpa_nudge.yml).
+
+- name: HPA unchanged | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: HPA unchanged
+
+- name: HPA unchanged | initialize
+  ansible.builtin.set_fact:
+    _hu_isvc: cp-hpa
+    _hu_hpa: cp-hpa-predictor
+    _hu_ann: example.com/owner
+    _hu_lbl: example.com/team
+    _hu_isvc_lbl: kserve-pr-tester/hpa-label
+
+# --- setup: the InferenceService and its HPA ---
+- name: HPA unchanged [setup] | start evidence
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: HPA unchanged [setup]
+    ev_dir: "{{ _chk_dir }}/setup"
+
+- name: HPA unchanged [setup] | run setup
+  block:
+    - name: HPA unchanged [setup] | write input manifest
+      ansible.builtin.copy:
+        dest: "{{ _ev_dir }}/input-isvc.yaml"
+        mode: "0644"
+        content: |
+          apiVersion: serving.kserve.io/v1beta1
+          kind: InferenceService
+          metadata:
+            name: {{ _hu_isvc }}
+            namespace: {{ test_namespace }}
+            annotations:
+              serving.kserve.io/deploymentMode: RawDeployment
+              serving.kserve.io/autoscalerClass: hpa
+            labels:
+              app.kubernetes.io/managed-by: kserve-pr-tester
+              kserve-pr-tester/pr: "{{ pr_number }}"
+          spec:
+            predictor:
+              minReplicas: 1
+              maxReplicas: 3
+              containers:
+                {{ [_cp_http | combine({'name': 'kserve-container'})] | to_nice_yaml(indent=2) | indent(6) | trim }}
+
+    - name: HPA unchanged [setup] | apply
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl apply -f input-isvc.yaml > apply-output.txt 2> admission-stderr.txt
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _hu_adm
+      changed_when: true
+      failed_when: false
+
+    # Ready first: the reconciles of a starting pod have stopped by then.
+    - name: HPA unchanged [setup] | wait for the HPA and a Ready InferenceService
+      ansible.builtin.shell: |
+        ns={{ test_namespace | quote }}
+        h=$(kubectl get hpa {{ _hu_hpa | quote }} -n "$ns" -o jsonpath='{.spec.maxReplicas}' 2>/dev/null)
+        r=$(kubectl get inferenceservice {{ _hu_isvc | quote }} -n "$ns" \
+              -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+        echo "hpa=${h:-none} ready=${r:-none}"
+      register: _hu_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (cp_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: "'hpa=none' not in _hu_wait.stdout and 'ready=True' in _hu_wait.stdout"
+      ignore_errors: true
+      when: _hu_adm.rc == 0
+  always:
+    - name: HPA unchanged [setup] | collect evidence
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: HPA unchanged [setup]
+        ev_objects: ["inferenceservice/{{ _hu_isvc }}", "horizontalpodautoscaler/{{ _hu_hpa }}"]
+        ev_match: ["{{ _hu_isvc }}"]
+        ev_isvc: "{{ _hu_isvc }}"
+
+- name: HPA unchanged [setup] | record the setup result
+  vars:
+    _out: "{{ _hu_wait.stdout | default('') }}"
+  ansible.builtin.set_fact:
+    _hu_ok: "{{ (_hu_adm.rc | default(1)) == 0 and 'hpa=none' not in _out and 'ready=True' in _out }}"
+    _chk_results: >-
+      {{ _chk_results + [{
+           'check': 'setup: the InferenceService becomes Ready with an HPA (min 1, max 3)',
+           'result': 'PASS' if (_hu_adm.rc | default(1)) == 0 and 'hpa=none' not in _out and 'ready=True' in _out else 'FAIL',
+           'detail': ('rejected at admission: ' ~ (_hu_adm.stderr | default('') | regex_replace('\s+', ' ') | truncate(300))) if (_hu_adm.rc | default(1)) != 0
+                     else ('HPA ' ~ _hu_hpa ~ ' with maxReplicas ' ~ (_out | regex_search('hpa=\S+') | replace('hpa=', '')) ~ ', InferenceService Ready')
+                       if 'hpa=none' not in _out and 'ready=True' in _out
+                     else ('not reached within ' ~ cp_timeout ~ 's: ' ~ _out ~ ' (see setup/isvc-status.txt)'),
+           'evidence': 'setup/isvc-status.txt'
+         }] }}
+
+- name: HPA unchanged | run the steps
+  when: _hu_ok | bool
+  block:
+    # --- foreign-metadata-kept ---
+    - name: HPA unchanged [foreign-metadata-kept] | annotate and label the HPA from another client
+      ansible.builtin.shell: |
+        d={{ (_chk_dir ~ '/foreign-metadata-kept') | quote }}
+        mkdir -p "$d"
+        ns={{ test_namespace | quote }}
+        { kubectl annotate hpa {{ _hu_hpa | quote }} -n "$ns" {{ (_hu_ann ~ '=team-a') | quote }} --overwrite
+          kubectl label hpa {{ _hu_hpa | quote }} -n "$ns" {{ (_hu_lbl ~ '=a') | quote }} --overwrite
+        } > "$d/foreign-edit.txt" 2>&1
+        kubectl get hpa {{ _hu_hpa | quote }} -n "$ns" -o json > "$d/hpa-before.json"
+      changed_when: true
+
+    - name: HPA unchanged [foreign-metadata-kept] | make the controller reconcile
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/hpa_nudge.yml"
+      vars:
+        nudge: {dir: "{{ _chk_dir }}/foreign-metadata-kept", value: "1"}
+
+    - name: HPA unchanged [foreign-metadata-kept] | read the HPA
+      ansible.builtin.shell: |
+        d={{ (_chk_dir ~ '/foreign-metadata-kept') | quote }}
+        kubectl get hpa {{ _hu_hpa | quote }} -n {{ test_namespace | quote }} -o json > "$d/hpa-after.json" 2>&1
+        python3 -I -c '
+        import json, sys
+        b, a = (json.load(open(p)) for p in sys.argv[1:3])
+        m = lambda o, k: (o.get("metadata", {}).get(k) or {})
+        print(json.dumps({
+          "rv_before": b["metadata"]["resourceVersion"], "rv_after": a["metadata"]["resourceVersion"],
+          "annotation": m(a, "annotations").get(sys.argv[3]), "label": m(a, "labels").get(sys.argv[4])}))
+        ' "$d/hpa-before.json" "$d/hpa-after.json" {{ _hu_ann | quote }} {{ _hu_lbl | quote }} | tee "$d/foreign-metadata.json"
+      register: _hu_fm
+      changed_when: false
+      failed_when: false
+
+    - name: HPA unchanged [foreign-metadata-kept] | record the result
+      vars:
+        _f: "{{ _hu_fm.stdout | default('{}', true) | from_json }}"
+        _gone: >-
+          {{ ([] if _f.annotation | default(none) == 'team-a' else ['annotation ' ~ _hu_ann])
+             + ([] if _f.label | default(none) == 'a' else ['label ' ~ _hu_lbl]) }}
+      ansible.builtin.set_fact:
+        _chk_results: >-
+          {{ _chk_results + [{
+               'check': 'foreign-metadata-kept: a reconcile that changes nothing keeps an annotation and a label another client added to the HPA',
+               'result': 'PASS' if _hu_nudged | bool and _gone | length == 0 else 'FAIL',
+               'detail': ('the nudge started no reconcile of ' ~ _hu_isvc ~ ' within ' ~ cp_hpa_reconcile_wait ~ 's (see foreign-metadata-kept/nudge.txt)') if not _hu_nudged | bool
+                         else ('kept ' ~ _hu_ann ~ ' and ' ~ _hu_lbl ~ '; resourceVersion ' ~ _f.rv_before ~ ' -> ' ~ _f.rv_after) if _gone | length == 0
+                         else ('the reconcile removed ' ~ (_gone | join(' and ')) ~ ' (HPA replaced: resourceVersion '
+                               ~ _f.rv_before | default('?') ~ ' -> ' ~ _f.rv_after | default('?') ~ ')'),
+               'evidence': 'foreign-metadata-kept/nudge.txt'
+             }] }}
+
+    # --- isvc-label-propagates: a desired label change still updates the HPA ---
+    - name: HPA unchanged [isvc-label-propagates] | label the InferenceService
+      ansible.builtin.shell: |
+        d={{ (_chk_dir ~ '/isvc-label-propagates') | quote }}
+        mkdir -p "$d"
+        kubectl label inferenceservice {{ _hu_isvc | quote }} -n {{ test_namespace | quote }} \
+          {{ (_hu_isvc_lbl ~ '=v1') | quote }} --overwrite > "$d/isvc-label.txt" 2>&1
+      changed_when: true
+
+    - name: HPA unchanged [isvc-label-propagates] | wait for the label on the HPA
+      ansible.builtin.command: kubectl get hpa {{ _hu_hpa }} -n {{ test_namespace }} -o json
+      register: _hu_lw_raw
+      changed_when: false
+      failed_when: false
+      retries: "{{ (cp_hpa_reconcile_wait | int / 2) | round(0, 'ceil') | int }}"
+      delay: 2
+      until: >-
+        _hu_lw_raw.rc == 0 and
+        ((_hu_lw_raw.stdout | from_json).metadata.labels | default({}, true))[_hu_isvc_lbl] | default('') == 'v1'
+      ignore_errors: true
+
+    - name: HPA unchanged [isvc-label-propagates] | keep the label value
+      ansible.builtin.set_fact:
+        _hu_lw:
+          stdout: >-
+            {{ (((_hu_lw_raw.stdout | from_json).metadata.labels | default({}, true))[_hu_isvc_lbl] | default(''))
+               if _hu_lw_raw.rc | default(1) == 0 else '' }}
+
+    # --- spec-edit-reverted: a spec change on the HPA is set back ---
+    - name: HPA unchanged [spec-edit-reverted] | edit maxReplicas on the HPA
+      ansible.builtin.shell: |
+        d={{ (_chk_dir ~ '/spec-edit-reverted') | quote }}
+        mkdir -p "$d"
+        kubectl patch hpa {{ _hu_hpa | quote }} -n {{ test_namespace | quote }} --type=merge \
+          -p '{"spec":{"maxReplicas":7}}' > "$d/hpa-edit.txt" 2>&1
+      changed_when: true
+
+    - name: HPA unchanged [spec-edit-reverted] | make the controller reconcile
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/hpa_nudge.yml"
+      vars:
+        nudge: {dir: "{{ _chk_dir }}/spec-edit-reverted", value: "2"}
+
+    - name: HPA unchanged [spec-edit-reverted] | wait for maxReplicas 3
+      ansible.builtin.command: kubectl get hpa {{ _hu_hpa }} -n {{ test_namespace }} -o jsonpath={.spec.maxReplicas}
+      register: _hu_sw
+      changed_when: false
+      failed_when: false
+      retries: "{{ (cp_hpa_reconcile_wait | int / 2) | round(0, 'ceil') | int }}"
+      delay: 2
+      until: _hu_sw.stdout | trim == '3'
+      ignore_errors: true
+
+    # --- stop-deletes-hpa ---
+    - name: HPA unchanged [stop-deletes-hpa] | stop the InferenceService
+      ansible.builtin.shell: |
+        d={{ (_chk_dir ~ '/stop-deletes-hpa') | quote }}
+        mkdir -p "$d"
+        kubectl annotate inferenceservice {{ _hu_isvc | quote }} -n {{ test_namespace | quote }} \
+          serving.kserve.io/stop=true --overwrite > "$d/stop.txt" 2>&1
+      changed_when: true
+
+    - name: HPA unchanged [stop-deletes-hpa] | wait for the HPA to be deleted
+      ansible.builtin.shell: |
+        kubectl get hpa {{ _hu_hpa | quote }} -n {{ test_namespace | quote }} -o name 2>&1 | grep -q NotFound && echo gone || echo present
+      register: _hu_stop
+      changed_when: false
+      failed_when: false
+      retries: "{{ (cp_hpa_reconcile_wait | int / 2) | round(0, 'ceil') | int }}"
+      delay: 2
+      until: _hu_stop.stdout == 'gone'
+      ignore_errors: true
+
+    - name: HPA unchanged | write what the later steps saw
+      ansible.builtin.copy:
+        dest: "{{ _chk_dir }}/{{ item.dir }}/result.txt"
+        mode: "0644"
+        content: "{{ item.text }}\n"
+      loop:
+        - dir: isvc-label-propagates
+          text: "HPA label {{ _hu_isvc_lbl }} after labelling the InferenceService (waited up to {{ cp_hpa_reconcile_wait }}s): {{ _hu_lw.stdout | default('') | trim or 'not set' }}"
+        - dir: spec-edit-reverted
+          text: "HPA maxReplicas after setting it to 7 and a reconcile (waited up to {{ cp_hpa_reconcile_wait }}s; the InferenceService says 3): {{ _hu_sw.stdout | default('') | trim or 'unknown' }}"
+        - dir: stop-deletes-hpa
+          text: "HPA after serving.kserve.io/stop=true (waited up to {{ cp_hpa_reconcile_wait }}s): {{ _hu_stop.stdout | default('') }}"
+      loop_control:
+        label: "{{ item.dir }}"
+
+    - name: HPA unchanged | record the later steps
+      ansible.builtin.set_fact:
+        _chk_results: >-
+          {{ _chk_results + [
+               {'check': 'isvc-label-propagates: a label added to the InferenceService reaches the HPA',
+                'result': 'PASS' if _hu_lw.stdout | default('') | trim == 'v1' else 'FAIL',
+                'detail': ('HPA has ' ~ _hu_isvc_lbl ~ '=v1') if _hu_lw.stdout | default('') | trim == 'v1'
+                          else ('HPA has no ' ~ _hu_isvc_lbl ~ '=v1 after ' ~ cp_hpa_reconcile_wait ~ 's'),
+                'evidence': 'isvc-label-propagates/result.txt'},
+               {'check': "spec-edit-reverted: maxReplicas edited on the HPA is set back to the InferenceService's 3",
+                'result': 'PASS' if _hu_sw.stdout | default('') | trim == '3' else 'FAIL',
+                'detail': 'maxReplicas back to 3' if _hu_sw.stdout | default('') | trim == '3'
+                          else ('blocked: the nudge started no reconcile (see spec-edit-reverted/nudge.txt)') if not _hu_nudged | bool
+                          else ('maxReplicas still ' ~ (_hu_sw.stdout | default('') | trim or 'unknown') ~ ' after ' ~ cp_hpa_reconcile_wait ~ 's'),
+                'evidence': 'spec-edit-reverted/result.txt'},
+               {'check': 'stop-deletes-hpa: serving.kserve.io/stop=true on the InferenceService deletes the HPA',
+                'result': 'PASS' if _hu_stop.stdout | default('') == 'gone' else 'FAIL',
+                'detail': 'HPA deleted' if _hu_stop.stdout | default('') == 'gone'
+                          else ('HPA still there after ' ~ cp_hpa_reconcile_wait ~ 's'),
+                'evidence': 'stop-deletes-hpa/result.txt'}
+             ] }}
+
+- name: HPA unchanged | state why the steps did not run
+  when: not _hu_ok | bool
+  ansible.builtin.copy:
+    dest: "{{ _chk_dir }}/{{ item }}/result.txt"
+    mode: "0644"
+    content: "Not run: the InferenceService never became Ready with an HPA (see setup/isvc-status.txt).\n"
+  loop: [foreign-metadata-kept, isvc-label-propagates, spec-edit-reverted, stop-deletes-hpa]
+
+- name: HPA unchanged | record the steps that could not run
+  when: not _hu_ok | bool
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'foreign-metadata-kept: a reconcile that changes nothing keeps an annotation and a label another client added to the HPA',
+            'result': 'FAIL', 'detail': 'blocked: no Ready InferenceService with an HPA (see setup/isvc-status.txt)', 'evidence': 'foreign-metadata-kept/result.txt'},
+           {'check': 'isvc-label-propagates: a label added to the InferenceService reaches the HPA',
+            'result': 'FAIL', 'detail': 'blocked: no Ready InferenceService with an HPA (see setup/isvc-status.txt)', 'evidence': 'isvc-label-propagates/result.txt'},
+           {'check': "spec-edit-reverted: maxReplicas edited on the HPA is set back to the InferenceService's 3",
+            'result': 'FAIL', 'detail': 'blocked: no Ready InferenceService with an HPA (see setup/isvc-status.txt)', 'evidence': 'spec-edit-reverted/result.txt'},
+           {'check': 'stop-deletes-hpa: serving.kserve.io/stop=true on the InferenceService deletes the HPA',
+            'result': 'FAIL', 'detail': 'blocked: no Ready InferenceService with an HPA (see setup/isvc-status.txt)', 'evidence': 'stop-deletes-hpa/result.txt'}
+         ] }}
+
+- name: HPA unchanged | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: ["inferenceservice/{{ _hu_isvc }}"]
+    chk_intro: >-
+      In Standard (RawDeployment) mode the controller must leave an
+      InferenceService's HPA alone when nothing it manages changed, so labels
+      and annotations other clients add to the HPA survive a reconcile. The
+      HPA it sends always has spec.behavior, which the API server fills with
+      defaults: a comparison that does not account for them replaces the HPA
+      on every reconcile. Real changes must still reach the HPA. The
+      controller does not watch HPAs, so each step annotates the
+      InferenceService to start a reconcile and proves it from the controller
+      log (nudge.txt).
+    chk_scenarios:
+      - id: setup
+        title: InferenceService with an HPA
+        shape: "custom predictor, `serving.kserve.io/autoscalerClass: hpa`, minReplicas 1, maxReplicas 3"
+        expect: "Ready, HPA `{{ _hu_hpa }}` with maxReplicas 3"
+        files: [isvc-status.txt]
+      - id: foreign-metadata-kept
+        title: annotation and label added to the HPA by another client, then a reconcile
+        shape: "`{{ _hu_ann }}=team-a` and `{{ _hu_lbl }}=a` on the HPA; InferenceService annotated to start a reconcile"
+        expect: "both still on the HPA after the reconcile"
+        files: [nudge.txt, foreign-metadata.json]
+      - id: isvc-label-propagates
+        title: label added to the InferenceService
+        shape: "`{{ _hu_isvc_lbl }}=v1` on the InferenceService"
+        expect: "the HPA gets the label"
+        files: [result.txt]
+      - id: spec-edit-reverted
+        title: maxReplicas edited on the HPA, then a reconcile
+        shape: "HPA maxReplicas set to 7"
+        expect: "set back to 3"
+        files: [nudge.txt, result.txt]
+      - id: stop-deletes-hpa
+        title: InferenceService stopped
+        shape: "`serving.kserve.io/stop=true` on the InferenceService"
+        expect: "the HPA is deleted"
+        files: [result.txt]

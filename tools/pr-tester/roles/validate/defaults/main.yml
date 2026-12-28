@@ -139,6 +139,12 @@ predictor_checks:
     raw_only: true
     needs_install: [kserve]
     enabled: true
+  - id: hpa-unchanged
+    title: A reconcile that changes nothing leaves the InferenceService's HPA alone
+    tasks: predictor/hpa_unchanged.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
 
 # --- predictor checks: shared tunables ---
 # Seconds to wait for a Deployment, readiness or a TrainedModel condition.
@@ -166,6 +172,12 @@ cp_pod_reason_missing_image: "registry.invalid/kserve-pr-tester/missing:0"
 cp_pod_reason_invalid_image: "bad%image"
 # Requested CPU no node has.
 cp_pod_reason_unschedulable_cpu: "1000"
+
+# hpa-unchanged: seconds to wait for the reconcile an InferenceService
+# annotation starts (and for its effect on the HPA), and seconds to let that
+# reconcile reach its HPA step before the HPA is read.
+cp_hpa_reconcile_wait: 60
+cp_hpa_settle: 5
 
 # Never downloaded: the TrainedModel's parent is not a multi-model predictor.
 cp_tm_storage_uri: "gs://kfserving-examples/models/sklearn/1.0/model"
@@ -230,6 +242,11 @@ runtime_checks:
     tasks: runtime/sync_predict_slow_warning.yml
     needs_install: [kserve]
     enabled: true
+  - id: repository-load-missing-model-not-ready
+    title: Repository load of a model whose files are missing answers 503 ModelNotReady
+    tasks: runtime/repository_load_missing_model.yml
+    needs_install: [kserve]
+    enabled: true
 rt_isvcs: []            # InferenceService names to consider; empty = all Ready ones in test_namespace
 rt_max_isvcs: 3         # distinct runtime images to probe
 rt_sdk_source: tree     # tree: copy python/kserve/kserve from the tree under test; image: SDK in the runtime image
@@ -266,6 +283,11 @@ llmisvc_checks:
     tasks: llmisvc/scheduler_config_file_tls.yml
     needs_install: [llmisvc]
     enabled: true
+  - id: v1alpha1-preserves-status
+    title: Status written by the controller survives reads and writes through v1alpha1
+    tasks: llmisvc/v1alpha1_preserves_status.yml
+    needs_install: [llmisvc]
+    enabled: true
 
 # Seconds to wait for the workload pod to launch the stub vllm.
 ls_timeout: 240
@@ -291,6 +313,14 @@ ls_scheduler_event_wait: 20
 # Path given to the scheduler's --config-file. Never read: the scheduler runs
 # ls_image instead of the endpoint picker, only the rendered Deployment counts.
 ls_scheduler_config_path: /etc/epp/config.yaml
+# v1alpha1-preserves-status: seconds to wait for the controller's status
+# (and for it to come back before each write); seconds the v2 watch keeps
+# running after each v1alpha1 write; give the service a managed scheduler so
+# status.router.scheduler.features can be compared (false: no scheduler, that
+# row is SKIP).
+ls_conversion_timeout: 180
+ls_conversion_watch_settle: 5
+ls_conversion_scheduler: true
 # Never downloaded: storageInitializer is disabled for the stub services.
 ls_model_uri: "hf://facebook/opt-125m"
 ls_model_name: "facebook/opt-125m"

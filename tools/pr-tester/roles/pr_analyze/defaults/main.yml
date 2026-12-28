@@ -7,8 +7,10 @@ auto_detect_components: true
 # Order matters: first match wins per file, but a PR touching multiple
 # components activates all of them.
 _component_rules:
-  # LLMISvc controller
-  - pattern: "(cmd/llmisvc|pkg/controller/v1alpha2/llmisvc|pkg/apis/serving/v1alpha2|config/llmisvc|config/llmisvcconfig|config/components/llmisvc|charts/kserve-llmisvc)"
+  # LLMISvc controller. The v1alpha1 LLMInferenceService API and CRD belong
+  # here too: the llmisvc controller serves their conversion and validation
+  # webhooks, the kserve controller never uses them.
+  - pattern: "(cmd/llmisvc|pkg/controller/v1alpha2/llmisvc|pkg/apis/serving/v1alpha2|pkg/apis/serving/v1alpha1/llm_inference_service|config/crd/full/llmisvc|config/llmisvc|config/llmisvcconfig|config/components/llmisvc|charts/kserve-llmisvc)"
     component: llmisvc
 
   # LocalModel / ModelCache
@@ -129,7 +131,10 @@ _component_config:
     images: ["controller", "storage-initializer"]
     models: ["sklearn-iris"]
 
+  # The runtime checks copy the SDK under test into the deployed predictor,
+  # so SDK-only changes are judged without rebuilding the runtime images.
   python_sdk:
     install_types: ["kserve"]
     images: ["controller", "storage-initializer"]
     models: ["sklearn-iris"]
+    suites: ["runtime"]
