@@ -194,12 +194,43 @@ async def main():
                 "blocked: slow inline predict does not warn at all (see slow-default)"
                 + ("" if raised_ok else f"; exception seen: {type(err).__name__}: {err}"), "slow-default")
     else:
+        leaked = [label for label, text in (
+            ("exception text", "probe predict failure"),
+            ("request data", "1.0, 2.0, 3.0, 4.0"),
+        ) if any(text in m for m in w)]
         scenario("raises", "a slow predict that raises still warns",
-                 "one warning, and the original exception reaches the caller unchanged",
-                 raised_ok and len(w) == 1,
-                 f"{count(len(w))}; exception: {type(err).__name__ if err else 'none'}: {err}", w)
+                 "one warning without the exception text or request data, and the "
+                 "original exception reaches the caller unchanged",
+                 raised_ok and len(w) == 1 and not leaked,
+                 f"{count(len(w))}; exception: {type(err).__name__ if err else 'none'}: {err}"
+                 + (f"; warning contains the {' and the '.join(leaked)}" if leaked else ""), w)
 
-    # 5-7. Settings.
+    # 5. Slow predict offloaded to a worker thread.
+    name = "probe-offloaded"
+    title = "offloaded sync predict does not warn"
+    expect = ("no warning for 2 slow calls with offload_sync_predict=True: "
+              "the event loop is not held, and the response is what predict returned")
+    try:
+        model = SlowModel(name, DELAY, offload_sync_predict=True)
+    except TypeError as e:
+        out["scenarios"].append(dict(id="offloaded", title=title, expect=expect, result="SKIP",
+                                     detail=f"this SDK has no offload_sync_predict ({e})", warnings=[]))
+        model = None
+    if model is not None:
+        mark = len(capture.messages)
+        responses, err = await call(model, times=2)
+        w = warnings_for(name, mark)
+        if not first_ok and not w:
+            blocked("offloaded", title, expect,
+                    "blocked: slow inline predict does not warn at all, so no warning here "
+                    "proves nothing (see slow-default)", "slow-default")
+        else:
+            scenario("offloaded", title, expect,
+                     err is None and not w and responses[:1] == [{"predictions": BODY["instances"]}],
+                     f"the call failed: {type(err).__name__}: {err}" if err else
+                     f"{count(len(w))} for 2 slow offloaded calls; response: {json.dumps(responses[:1])[:200]}", w)
+
+    # 6-8. Settings.
     if not supported:
         scenario("settings", "Model accepts the warning settings",
                  f"Model(name, {SETTINGS[0]}=..., {SETTINGS[1]}=...) is accepted",

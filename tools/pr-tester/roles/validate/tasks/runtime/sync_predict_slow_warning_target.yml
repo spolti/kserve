@@ -121,7 +121,7 @@
     _chk_results: >-
       {{ _chk_results + [{
            'check': _rt_id ~ ': ' ~ item.title,
-           'result': 'PASS' if item.result == 'PASS' else 'FAIL',
+           'result': item.result if item.result in ['PASS', 'SKIP'] else 'FAIL',
            'detail': item.detail,
            'evidence': _rt_id ~ '/' ~ (item.blocked_by | default(item.id)) ~ '.txt'
          }] }}

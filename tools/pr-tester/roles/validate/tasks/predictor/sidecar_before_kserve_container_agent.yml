@@ -1,0 +1,144 @@
+---
+# Behavior: with a sidecar before kserve-container and the agent injected
+# (logger on, Standard mode), the agent takes what it copies from the
+# predictor from kserve-container by name, not from the first container:
+# its SERVING_READINESS_PROBE (without it the agent exits and the pod never
+# becomes Ready) and its securityContext (a leading sidecar's settings, e.g.
+# privileged, must not reach the agent).
+#
+# The sidecar has no readiness probe and allows privilege escalation;
+# kserve-container has an httpGet probe and a restricted securityContext
+# (no privilege escalation, all capabilities dropped, RuntimeDefault
+# seccomp). Only settings that cannot stop a container from starting are
+# used, so the agent's image does not decide the result.
+
+- name: Sidecar before kserve-container with the agent | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Sidecar before kserve-container with the agent
+
+- name: Sidecar before kserve-container with the agent | run scenario
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/isvc_scenario.yml"
+  vars:
+    sc:
+      id: sidecar-first-agent
+      isvc: cp-sidecar-agent
+      logger: {mode: all, url: "{{ aq_logger_url }}"}
+      containers: >-
+        {{ [_cp_sleep | combine({'name': 'sidecar',
+                                  'securityContext': {'allowPrivilegeEscalation': true}}),
+            _cp_http | combine({'name': 'kserve-container',
+                                'readinessProbe': {'httpGet': {'path': '/', 'port': 8080}},
+                                'securityContext': {'allowPrivilegeEscalation': false,
+                                                    'capabilities': {'drop': ['ALL']},
+                                                    'seccompProfile': {'type': 'RuntimeDefault'}}})] }}
+      wait_ready: true
+
+# The agent is injected when the pod is created, so the pod (not the
+# Deployment) holds what it got.
+- name: Sidecar before kserve-container with the agent | judge the agent in the pod
+  ansible.builtin.shell: |
+    d={{ (_chk_dir ~ '/sidecar-first-agent') | quote }}
+    pod=$(kubectl get pods -n {{ test_namespace }} -l serving.kserve.io/inferenceservice=cp-sidecar-agent \
+            -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
+    if [ -z "$pod" ]; then
+      echo "Not judged: no pod (see isvc-status.txt)." > "$d/agent.txt"
+      echo '{"pod": false}'; exit 0
+    fi
+    kubectl get pod "$pod" -n {{ test_namespace }} -o json > "$d/pod.json"
+    python3 -I -c '
+    import json, sys
+    pod = json.load(open(sys.argv[1]))
+    cs = {c.get("name"): c for c in pod["spec"]["containers"]}
+    agent, pred, side = cs.get("agent"), cs.get("kserve-container") or {}, cs.get("sidecar") or {}
+    env = {e.get("name"): e.get("value") for e in (agent or {}).get("env") or []}
+    raw = env.get("SERVING_READINESS_PROBE")
+    try:
+        probe = json.loads(raw) if raw else None
+    except ValueError:
+        probe = "unparsable: " + raw
+    out = {"pod": True, "containers": list(cs), "agent": agent is not None, "probe": probe,
+           "predictor_probe": pred.get("readinessProbe"),
+           "agent_sc": (agent or {}).get("securityContext"), "predictor_sc": pred.get("securityContext"),
+           "sidecar_sc": side.get("securityContext")}
+    print(json.dumps(out))
+    ' "$d/pod.json" > "$d/agent.json"
+    python3 -I -c '
+    import json, sys
+    o = json.load(open(sys.argv[1]))
+    print("containers: " + " ".join(o["containers"]))
+    print("agent SERVING_READINESS_PROBE: " + json.dumps(o["probe"]))
+    print("kserve-container readinessProbe: " + json.dumps(o["predictor_probe"]))
+    print("agent securityContext: " + json.dumps(o["agent_sc"]))
+    print("kserve-container securityContext: " + json.dumps(o["predictor_sc"]))
+    print("sidecar securityContext: " + json.dumps(o["sidecar_sc"]))
+    ' "$d/agent.json" > "$d/agent.txt"
+    cat "$d/agent.json"
+  register: _sa_judge
+  changed_when: false
+  failed_when: false
+
+- name: Sidecar before kserve-container with the agent | record results
+  vars:
+    _created: "{{ _sc.outcome == 'created' }}"
+    _a: "{{ _sa_judge.stdout | default('{\"pod\": false}', true) | from_json }}"
+    _no_pod: >-
+      {{ ('blocked: no Deployment (see ' ~ _sc.reason_evidence ~ ')') if not _created | bool
+         else 'blocked: no pod (see sidecar-first-agent/isvc-status.txt)' }}
+    _no_agent: "blocked: no agent container in the pod (see sidecar-first-agent/agent.txt)"
+    _probe: "{{ _a.probe | default(none) }}"
+    _probe_port: "{{ ((_probe | default({}, true)).httpGet | default({})).port | default('') | string }}"
+    _probe_ok: "{{ _probe is mapping and _probe_port == '8080' and ((_probe.httpGet | default({})).path | default('/')) == '/' }}"
+    _sc_ok: "{{ _a.agent_sc | default(none) == _a.predictor_sc | default(none) }}"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': 'no controller panic for the InferenceService',
+            'result': 'PASS' if _sc.panics | length == 0 else 'FAIL',
+            'detail': 'none in the controller log' if _sc.panics | length == 0 else _sc.panics[0],
+            'evidence': 'sidecar-first-agent/controller-panics-this-scenario-summary.txt'},
+           {'check': 'the agent is injected next to the sidecar and kserve-container',
+            'result': 'PASS' if _a.agent | default(false) else 'FAIL',
+            'detail': ('pod containers: ' ~ (_a.containers | join(' '))) if _a.pod | default(false) else _no_pod,
+            'evidence': 'sidecar-first-agent/agent.txt'},
+           {'check': "the agent's SERVING_READINESS_PROBE is kserve-container's probe, not the sidecar's (none)",
+            'result': 'PASS' if _probe_ok | bool else 'FAIL',
+            'detail': _no_pod if not _a.pod | default(false)
+                      else _no_agent if not _a.agent | default(false)
+                      else ('httpGet :8080/ from kserve-container') if _probe_ok | bool
+                      else ('agent has no SERVING_READINESS_PROBE: it was taken from the first container (the sidecar has none)') if _probe is none
+                      else ('agent SERVING_READINESS_PROBE: ' ~ (_probe | to_json | truncate(200))),
+            'evidence': 'sidecar-first-agent/agent.txt'},
+           {'check': "the agent's securityContext is kserve-container's, not the leading sidecar's",
+            'result': 'PASS' if _a.agent | default(false) and _sc_ok | bool else 'FAIL',
+            'detail': _no_pod if not _a.pod | default(false)
+                      else _no_agent if not _a.agent | default(false)
+                      else ('same as kserve-container: ' ~ (_a.predictor_sc | to_json)) if _sc_ok | bool
+                      else ('agent ' ~ (_a.agent_sc | to_json) ~ ', kserve-container ' ~ (_a.predictor_sc | to_json)
+                            ~ ((', copied from the sidecar ' ~ (_a.sidecar_sc | to_json)) if _a.agent_sc | default(none) == _a.sidecar_sc | default(none) else '')),
+            'evidence': 'sidecar-first-agent/agent.txt'},
+           {'check': 'InferenceService becomes Ready (the agent starts)',
+            'result': 'PASS' if _sc.ready | bool else 'FAIL',
+            'detail': 'Ready=True' if _sc.ready | bool
+                      else _no_pod if not _created | bool
+                      else ('not Ready within ' ~ _chk_timeout ~ 's: ' ~ (_sc.isvc_status or 'no status')),
+            'evidence': 'sidecar-first-agent/isvc-status.txt' if _created | bool else _sc.reason_evidence}
+         ] }}
+
+- name: Sidecar before kserve-container with the agent | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects: [inferenceservice/cp-sidecar-agent]
+    chk_intro: >-
+      With a sidecar before kserve-container and the agent injected (logger
+      on), the agent must take the predictor's readiness probe and
+      securityContext from kserve-container by name, not from the first
+      container. Without the probe the agent exits and the pod never becomes
+      Ready; with the sidecar's securityContext the agent gets the sidecar's
+      privileges instead of the predictor's restrictions.
+    chk_scenarios:
+      - id: sidecar-first-agent
+        title: Sidecar (no probe, privilege escalation allowed) before a restricted kserve-container, logger on
+        shape: "`[sidecar, kserve-container (httpGet :8080/, no privilege escalation, drop ALL, RuntimeDefault)]` + logger"
+        expect: "agent SERVING_READINESS_PROBE httpGet :8080/; agent securityContext equal to kserve-container's; Ready"
+        files: [agent.txt, isvc-status.txt, controller-panics-this-scenario-summary.txt]

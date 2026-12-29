@@ -1,0 +1,87 @@
+---
+# Behavior: with the agent injected in a Knative pod, readiness chains
+# queue-proxy => agent => user container. queue-proxy's probe on the agent
+# port is always an HTTP GET with "K-Network-Probe: queue" (a TCP check would
+# only show the agent listens; the agent serves plain HTTP, so never HTTPS),
+# and the agent keeps the user's original probe. So the pod is not Ready
+# until the user container is, whatever kind of probe the user set.
+#
+# Scenarios (the user container is cp_image running python's http.server):
+#   tcp-probe-gated     no probe: Knative's default tcpSocket probe; port 8080
+#                       opens only once /tmp/ready exists
+#   http-probe-gated    httpGet /ready, no port; /ready answers 404 until
+#                       /tmp/ready exists
+#   https-probe-scheme  httpGet HTTPS /healthz; only the probes are judged:
+#                       Knative's prober verifies certificates, so a
+#                       self-signed user container never becomes Ready
+
+- name: Queue-proxy probe chain | open check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_begin.yml"
+  vars:
+    chk_label: Queue-proxy probe chain
+
+- name: Queue-proxy probe chain | initialize
+  ansible.builtin.set_fact:
+    _qc_base: "{{ _cp_http | combine({'name': 'kserve-container'}) }}"
+
+- name: Queue-proxy probe chain | scenarios
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/agent/queue_proxy_probe_chain_scenario.yml"
+  loop:
+    - id: tcp-probe-gated
+      name: aq-chain-tcp
+      gate: true
+      container: >-
+        {{ _qc_base | combine({'command': ['sh', '-c',
+             'while [ ! -f /tmp/ready ]; do sleep 1; done; cd /tmp && exec python3 -m http.server 8080']}) }}
+      expect: {qp_path: /, agent_kind: tcpSocket}
+    - id: http-probe-gated
+      name: aq-chain-http
+      gate: true
+      container: >-
+        {{ _qc_base | combine({'command': ['sh', '-c', 'cd /tmp && exec python3 -m http.server 8080'],
+                               'readinessProbe': {'httpGet': {'path': '/ready'}}}) }}
+      expect: {qp_path: /ready, agent_kind: httpGet, agent_scheme: HTTP, agent_path: /ready}
+    - id: https-probe-scheme
+      name: aq-chain-https
+      gate: false
+      container: >-
+        {{ _qc_base | combine({'readinessProbe': {'httpGet': {'path': '/healthz', 'scheme': 'HTTPS'}}}) }}
+      expect: {qp_path: /healthz, agent_kind: httpGet, agent_scheme: HTTPS, agent_path: /healthz}
+  loop_control:
+    loop_var: qc
+    label: "{{ qc.id }}"
+
+- name: Queue-proxy probe chain | close check
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/predictor/frame_end.yml"
+  vars:
+    chk_objects:
+      - inferenceservice/aq-chain-tcp
+      - inferenceservice/aq-chain-http
+      - inferenceservice/aq-chain-https
+    chk_intro: >-
+      With the agent injected in a Knative pod, readiness must chain
+      queue-proxy => agent => user container: queue-proxy probes the agent
+      port with an HTTP GET carrying K-Network-Probe: queue (never a TCP
+      check, which only shows the agent is listening, and never HTTPS, which
+      the agent does not serve), and the agent keeps the user's original
+      probe. The gated scenarios keep the user container unready for
+      {{ aq_gate_seconds }}s (port closed, or the probe path answering 404),
+      then make it ready: the pod must stay not Ready, then become Ready. The
+      HTTPS scenario judges only the probes, because Knative's prober
+      verifies certificates and the user container's would be self-signed.
+    chk_scenarios:
+      - id: tcp-probe-gated
+        title: no user probe (Knative's default tcpSocket), port opens late
+        shape: "`kserve-container` listens on 8080 only once /tmp/ready exists; logger on"
+        expect: "queue-proxy: httpGet HTTP :9081/ with K-Network-Probe: queue; agent: tcpSocket :8080; not Ready, then Ready"
+        files: [probe-chain.txt, gate.txt, isvc-status.txt]
+      - id: http-probe-gated
+        title: httpGet /ready with no port, 404 until ready
+        shape: "`readinessProbe.httpGet.path: /ready`; /ready exists once /tmp/ready is created"
+        expect: "queue-proxy: httpGet HTTP :9081/ready with the header; agent: httpGet HTTP :8080/ready; not Ready, then Ready"
+        files: [probe-chain.txt, gate.txt, isvc-status.txt]
+      - id: https-probe-scheme
+        title: httpGet HTTPS /healthz
+        shape: "`readinessProbe.httpGet: {path: /healthz, scheme: HTTPS}`"
+        expect: "queue-proxy: httpGet HTTP (not HTTPS) :9081/healthz with the header; agent: httpGet HTTPS :8080/healthz"
+        files: [probe-chain.txt]

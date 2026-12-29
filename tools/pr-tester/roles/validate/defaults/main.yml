@@ -139,6 +139,12 @@ predictor_checks:
     raw_only: true
     needs_install: [kserve]
     enabled: true
+  - id: sidecar-before-kserve-container-agent
+    title: With a sidecar first, the agent takes the predictor's probe and securityContext from kserve-container
+    tasks: predictor/sidecar_before_kserve_container_agent.yml
+    raw_only: true
+    needs_install: [kserve]
+    enabled: true
   - id: hpa-unchanged
     title: A reconcile that changes nothing leaves the InferenceService's HPA alone
     tasks: predictor/hpa_unchanged.yml
@@ -222,12 +228,22 @@ agent_checks:
     serverless_only: true
     needs_install: [kserve]
     enabled: true
+  - id: queue-proxy-readiness-follows-user-probe
+    title: With the agent, readiness follows the user container's own probe (tcpSocket, httpGet, HTTPS)
+    tasks: agent/queue_proxy_probe_chain.yml
+    serverless_only: true
+    needs_install: [kserve]
+    enabled: true
 
 # --- queue-proxy-readiness-targets-agent ---
 # Never reached: no request is sent; the logger only makes the agent get injected.
 aq_logger_url: "http://localhost:9/events"
 # Also judge pods already in the cluster that have agent and queue-proxy.
 aq_scan_existing: true
+# --- queue-proxy-readiness-follows-user-probe ---
+# Seconds the gated scenarios keep the user container unready (the pod must
+# stay not Ready) before making it ready.
+aq_gate_seconds: 30
 
 # ---------------------------------------------------------------------------
 # Runtime suite: -e run_runtime_tests=true (pr-test.sh --runtime-tests).

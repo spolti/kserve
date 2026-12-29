@@ -125,10 +125,11 @@
       thread and delays other requests and health checks. The KServe Python
       SDK must warn when one exceeds the threshold (100 ms by default), naming
       the model, the handler, the elapsed time and the threshold, at most once
-      per interval (60 s) per model instance; fast calls and async handlers
-      must not warn, threshold 0 disables it, interval 0 warns every time,
-      invalid settings raise ValueError, and the warning never changes the
-      result or the exception. The probe runs in a separate Python process
+      per interval (60 s) per model instance, without exception text or
+      request data; fast calls, async handlers and offloaded predictions
+      (offload_sync_predict) must not warn, threshold 0 disables it,
+      interval 0 warns every time, invalid settings raise ValueError, and the
+      warning never changes the result or the exception. The probe runs in a separate Python process
       inside the kserve-container of a deployed predictor, one per runtime
       image; the running server is not touched.
 

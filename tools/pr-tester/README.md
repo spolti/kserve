@@ -115,7 +115,7 @@ The GitLab path is read-only: it never comments on, approves or pushes to the MR
 
 | Option | ansible-playbook flag | Default | Description |
 |--------|----------------------|---------|-------------|
-| `--cluster TYPE` | `-e cluster_type=TYPE` | `kind` | Target cluster: `kind`, `minikube`, `crc`, `openshift` |
+| `--cluster TYPE` | `cTYPE` | `kind` | Target cluster: `kind`, `minikube`, `crc`, `openshift` |
 | `--engine ENGINE` | `-e engine=ENGINE` | `docker` | Container engine for image builds: `docker`, `podman` |
 | `--mode MODE` | `-e deployment_mode=MODE` | `raw` | Deploy mode: `raw` (standard), `serverless` (Knative) |
 | `--skip-scan` | `-e skip_security_scan=true` | `false` | Skip security scan of PR diff |
@@ -439,6 +439,7 @@ CustomPredictor container handling. All of them run in raw mode only and need th
 | `missing-kserve-container` | `[transformer-container, my-predictor]` | no panic, and either a Deployment with the containers unchanged or InvalidSpec reported on the InferenceService |
 | `unnamed-first-predictor` | `[my-predictor, sidecar]` | no panic, and a Deployment `my-predictor sidecar` or `kserve-container sidecar` (the defaulter may rename the first container) |
 | `sidecar-before-kserve-container` | `[sidecar (port 9000), kserve-container (port 8080)]` | no panic; Deployment containers `sidecar kserve-container`; Service `targetPort` 8080; Ready and HTTP 200 through the Service |
+| `sidecar-before-kserve-container-agent` | `[sidecar (no probe, allowPrivilegeEscalation true), kserve-container (httpGet :8080/, no privilege escalation, drop ALL, RuntimeDefault seccomp)]` + logger, so the agent is injected | no panic; the agent's `SERVING_READINESS_PROBE` is kserve-container's probe, not taken from the first container; the agent's `securityContext` equals kserve-container's, not the sidecar's; Ready (without the probe the agent exits). Judged on the pod (`agent.txt`, `pod.json`) |
 | `trainedmodel-without-kserve-container` | TrainedModel on an ISVC `[transformer-container, my-predictor]` | no panic for either object; `MemoryResourceAvailable=False` |
 | `defaulter-no-duplicate-names` | `[<unnamed>, kserve-container]`, server-side dry-run | never admitted with two `kserve-container`s; a rejection at admission passes (the message is recorded) |
 | `transformer-storage-uri-rejected` | `[transformer-container (STORAGE_URI), my-predictor]` | rejected at admission with `storage uri should not be specified in transformer container` |
@@ -472,6 +473,7 @@ Agent sidecar behavior. Serverless mode only (`--mode serverless`): queue-proxy 
 | Check id | Passes when |
 |----------|-------------|
 | `queue-proxy-readiness-targets-agent` | With the agent injected (logger on), queue-proxy's `USER_PORT` is 9081 and its readiness probe targets the agent port (9081) as an HTTP GET with `K-Network-Probe: queue`, not the user container's port; the InferenceService still becomes Ready. Also judges pods already deployed with agent + queue-proxy (any runtime) created after the current webhook started. |
+| `queue-proxy-readiness-follows-user-probe` | For three user probes (none, so Knative's default tcpSocket; httpGet `/ready` with no port; httpGet HTTPS `/healthz`), queue-proxy's probe is an HTTP GET (never HTTPS, never TCP) on 9081 with `K-Network-Probe: queue` and the user's path, nothing is left on the user port, and the agent keeps the original probe on the user port (tcpSocket, or httpGet with the original scheme and path). In the two gated scenarios the user container stays unready for `aq_gate_seconds` (30s; port closed, or `/ready` answering 404) and the pod must stay not Ready, then become Ready once it is ready (`gate.txt`). The HTTPS scenario judges only the probes: Knative's prober verifies certificates, so a self-signed user container never becomes Ready. |
 
 Tunables: `aq_logger_url`, `aq_scan_existing`.
 
@@ -481,7 +483,7 @@ KServe Python SDK behavior inside already deployed InferenceServices, any Python
 
 | Check id | Passes when |
 |----------|-------------|
-| `sync-predict-slow-warning` | An inline sync predict over the threshold logs one warning (model, handler, elapsed, threshold) per interval; fast and async calls do not; threshold 0 disables it, interval 0 warns every time; invalid settings raise `ValueError`; results and exceptions are unchanged. |
+| `sync-predict-slow-warning` | An inline sync predict over the threshold logs one warning (model, handler, elapsed, threshold) per interval; fast, async and offloaded (`offload_sync_predict`) calls do not; the warning omits exception text and request data; threshold 0 disables it, interval 0 warns every time; invalid settings raise `ValueError`; results and exceptions are unchanged. |
 | `repository-load-missing-model-not-ready` | `str()` of a `ModelMissingError` is its path, for a `str` and for a path-like object; `POST /v2/repository/models/<name>/load` for a model whose files are missing answers 503 `ModelNotReady` naming `ModelMissingError` and the path (not a 500), with the path given as `str` and as `pathlib.Path`, and through the sklearn runtime's own repository on an empty model directory (only where `sklearnserver` is installed, SKIP elsewhere). The probe builds the SDK's v2 endpoints and the model server's exception handlers in-process; the path-like load results are blocked by the `str()` one when it fails. |
 
 Python SDK PRs (`python/kserve/`) turn this suite on automatically.

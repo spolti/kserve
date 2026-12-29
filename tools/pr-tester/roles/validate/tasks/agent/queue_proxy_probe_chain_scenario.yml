@@ -1,0 +1,209 @@
+---
+# One scenario of queue_proxy_probe_chain.yml: a Knative InferenceService with
+# the agent injected (logger on), judged on the probes in its pod and, when
+# qc.gate, on readiness following the user container.
+#
+# Expects qc: {id, name, container, expect: {qp_path, agent_kind, agent_scheme,
+# agent_path}, gate (bool)}. In gated scenarios the user container is not
+# ready until /tmp/ready exists; the check creates it after aq_gate_seconds.
+# Appends this scenario's results to _chk_results.
+
+- name: "{{ _chk_label }} [{{ qc.id }}] | initialize"
+  ansible.builtin.set_fact:
+    _qc_dir: "{{ _chk_dir }}/{{ qc.id }}"
+    _qc_adm: {}
+    _qc_wait: {}
+    _qc_judge: {}
+    _qc_started: {}
+    _qc_gate: {}
+    _qc_touch: {}
+    _qc_ready: {}
+
+- name: "{{ _chk_label }} [{{ qc.id }}] | start evidence"
+  ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/begin.yml"
+  vars:
+    ev_label: "{{ _chk_label }} [{{ qc.id }}]"
+    ev_dir: "{{ _qc_dir }}"
+
+- name: "{{ _chk_label }} [{{ qc.id }}] | run scenario"
+  vars:
+    aq_isvc: {name: "{{ qc.name }}", container: "{{ qc.container }}"}
+  block:
+    - name: "{{ _chk_label }} [{{ qc.id }}] | write input manifest"
+      ansible.builtin.copy:
+        content: "{{ lookup('template', 'agent-readiness-isvc.yml.j2') }}"
+        dest: "{{ _ev_dir }}/input-isvc.yaml"
+        mode: "0644"
+
+    - name: "{{ _chk_label }} [{{ qc.id }}] | apply"
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl apply -f input-isvc.yaml > apply-output.txt 2> admission-stderr.txt
+        rc=$?
+        cat admission-stderr.txt >&2
+        exit $rc
+      register: _qc_adm
+      changed_when: true
+      failed_when: false
+
+    - name: "{{ _chk_label }} [{{ qc.id }}] | wait for a pod"
+      ansible.builtin.shell: |
+        kubectl get pods -n {{ test_namespace }} -l serving.kserve.io/inferenceservice={{ qc.name }} \
+          -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true
+      register: _qc_wait
+      changed_when: false
+      failed_when: false
+      retries: "{{ (_chk_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: _qc_wait.stdout | length > 0
+      ignore_errors: true
+      when: _qc_adm.rc == 0
+
+    - name: "{{ _chk_label }} [{{ qc.id }}] | judge the probes in the pod"
+      ansible.builtin.shell: |
+        cd {{ _ev_dir | quote }}
+        kubectl get pod {{ _qc_wait.stdout | quote }} -n {{ test_namespace }} -o json > pod.json
+        python3 -I {{ (role_path ~ '/files/queue_proxy_probe_chain.py') | quote }} \
+          --qp-path {{ qc.expect.qp_path | quote }} --agent-kind {{ qc.expect.agent_kind | quote }} \
+          --agent-scheme {{ qc.expect.agent_scheme | default('') | quote }} --agent-path {{ qc.expect.agent_path | default('') | quote }} \
+          < pod.json > probe-chain.txt
+        head -1 probe-chain.txt
+      register: _qc_judge
+      changed_when: false
+      failed_when: false
+      when: _qc_wait.stdout | default('') | length > 0
+
+    # Readiness is only meaningful once every container runs.
+    - name: "{{ _chk_label }} [{{ qc.id }}] | wait for every container to start"
+      ansible.builtin.command: >-
+        kubectl get pod {{ _qc_wait.stdout }} -n {{ test_namespace }}
+        -o jsonpath={{ '{range .status.containerStatuses[*]}{.name}={.started}{" "}{end}' | quote }}
+      register: _qc_started
+      changed_when: false
+      failed_when: false
+      retries: "{{ (_chk_timeout | int / 5) | round(0, 'ceil') | int }}"
+      delay: 5
+      until: >-
+        _qc_started.stdout is search('agent=true') and _qc_started.stdout is search('queue-proxy=true')
+        and _qc_started.stdout is search('kserve-container=true')
+      ignore_errors: true
+      when: qc.gate and _qc_wait.stdout | default('') | length > 0
+
+    - name: "{{ _chk_label }} [{{ qc.id }}] | watch readiness while the user container is not ready"
+      ansible.builtin.shell: |
+        d={{ _ev_dir | quote }}
+        : > "$d/gate.txt"
+        for _ in $(seq 1 {{ (aq_gate_seconds | int / 5) | round(0, 'ceil') | int }}); do
+          r=$(kubectl get pod {{ _qc_wait.stdout | quote }} -n {{ test_namespace }} \
+                -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+          echo "$(date -u +%H:%M:%S) pod Ready=$r" >> "$d/gate.txt"
+          sleep 5
+        done
+        grep -c 'Ready=True' "$d/gate.txt" || true
+      register: _qc_gate
+      changed_when: false
+      failed_when: false
+      when: qc.gate and _qc_started.stdout | default('') is search('kserve-container=true')
+
+    - name: "{{ _chk_label }} [{{ qc.id }}] | make the user container ready"
+      ansible.builtin.command: >-
+        kubectl exec {{ _qc_wait.stdout }} -n {{ test_namespace }} -c kserve-container -- touch /tmp/ready
+      register: _qc_touch
+      changed_when: true
+      failed_when: false
+      when: _qc_gate.stdout is defined
+
+    - name: "{{ _chk_label }} [{{ qc.id }}] | wait for the InferenceService to be Ready"
+      ansible.builtin.command: >-
+        kubectl wait --for=condition=Ready inferenceservice/{{ qc.name }}
+        -n {{ test_namespace }} --timeout={{ _chk_timeout }}s
+      register: _qc_ready
+      changed_when: false
+      failed_when: false
+      when: (_qc_touch.rc | default(1)) == 0
+  always:
+    - name: "{{ _chk_label }} [{{ qc.id }}] | collect evidence"
+      ansible.builtin.include_tasks: "{{ role_path }}/tasks/evidence/collect.yml"
+      vars:
+        ev_label: "{{ _chk_label }} [{{ qc.id }}]"
+        ev_objects: ["inferenceservice/{{ qc.name }}"]
+        ev_match: ["{{ qc.name }}"]
+        ev_isvc: "{{ qc.name }}"
+        ev_pods_selector: "serving.kserve.io/inferenceservice={{ qc.name }}"
+
+- name: "{{ _chk_label }} [{{ qc.id }}] | state why steps did not run"
+  ansible.builtin.copy:
+    dest: "{{ _qc_dir }}/{{ item.file }}"
+    mode: "0644"
+    content: "Not run: {{ item.why }}\n"
+  loop: >-
+    {{ ([{'file': 'probe-chain.txt', 'why': 'no pod (see admission-stderr.txt and isvc-status.txt)'}]
+         if _qc_judge.stdout is not defined else [])
+       + ([{'file': 'gate.txt', 'why': 'not every container started within ' ~ _chk_timeout ~ 's (see pod-state.txt)'}]
+         if qc.gate and _qc_gate.stdout is not defined else []) }}
+  loop_control:
+    label: "{{ item.file }}"
+
+- name: "{{ _chk_label }} [{{ qc.id }}] | record results"
+  vars:
+    _admitted: "{{ (_qc_adm.rc | default(1)) == 0 }}"
+    _no_pod: >-
+      {{ ('rejected at admission: ' ~ (_qc_adm.stderr | default('') | regex_replace('\s+', ' ') | truncate(300))) if not _admitted | bool
+         else 'no pod within ' ~ _chk_timeout ~ 's (see ' ~ qc.id ~ '/isvc-status.txt)' }}
+    _j: "{{ (_qc_judge.stdout | default('{\"rows\": []}', true)).splitlines() | first | from_json }}"
+    _row: "{{ dict(_j.rows | map(attribute='id') | zip(_j.rows)) }}"
+    _titles:
+      qp-on-agent-port: "queue-proxy's readiness probe targets the agent port, none left on the user port"
+      qp-probe-form: "that probe is an HTTP (not HTTPS) GET with K-Network-Probe: queue and path {{ qc.expect.qp_path }}"
+      agent-keeps-original: >-
+        the agent keeps the original probe on the user port
+        ({{ qc.expect.agent_kind }}{{ (' ' ~ qc.expect.agent_scheme) if qc.expect.agent_scheme | default('') else '' }}{{ (' ' ~ qc.expect.agent_path) if qc.expect.agent_path | default('') else '' }})
+    _file: "{{ qc.id }}/probe-chain.txt"
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': qc.id ~ ': ' ~ (_titles['qp-on-agent-port'] | trim),
+            'result': 'PASS' if (_row['qp-on-agent-port'] | default({})).ok | default(false) else 'FAIL',
+            'detail': ('blocked: ' ~ _no_pod) if _qc_judge.stdout is not defined
+                      else _row.pair.detail if 'pair' in _row else _row['qp-on-agent-port'].detail,
+            'evidence': _file},
+           {'check': qc.id ~ ': ' ~ (_titles['qp-probe-form'] | trim),
+            'result': 'PASS' if (_row['qp-probe-form'] | default({})).ok | default(false) else 'FAIL',
+            'detail': ('blocked: ' ~ _no_pod) if _qc_judge.stdout is not defined
+                      else ('blocked: ' ~ _row.pair.detail) if 'pair' in _row else _row['qp-probe-form'].detail,
+            'evidence': _file},
+           {'check': qc.id ~ ': ' ~ (_titles['agent-keeps-original'] | trim),
+            'result': 'PASS' if (_row['agent-keeps-original'] | default({})).ok | default(false) else 'FAIL',
+            'detail': ('blocked: ' ~ _no_pod) if _qc_judge.stdout is not defined
+                      else ('blocked: ' ~ _row.pair.detail) if 'pair' in _row else _row['agent-keeps-original'].detail,
+            'evidence': _file}
+         ] }}
+
+- name: "{{ _chk_label }} [{{ qc.id }}] | record readiness results"
+  when: qc.gate
+  vars:
+    _started: "{{ _qc_gate.stdout is defined }}"
+    _true_count: "{{ (_qc_gate.stdout | default('0', true) | trim) | int }}"
+    _pair: "{{ ((_qc_judge.stdout | default('{\"rows\": []}', true)).splitlines() | first | from_json).rows | selectattr('id', 'equalto', 'pair') | list }}"
+    _no_start: >-
+      {{ ('blocked: no pod (see ' ~ qc.id ~ '/probe-chain.txt)') if _qc_judge.stdout is not defined
+         else ('blocked: ' ~ _pair[0].detail ~ ' (see ' ~ qc.id ~ '/probe-chain.txt)') if _pair | length > 0
+         else 'blocked: not every container started within ' ~ _chk_timeout ~ 's (see ' ~ qc.id ~ '/pod-state.txt)' }}
+  ansible.builtin.set_fact:
+    _chk_results: >-
+      {{ _chk_results + [
+           {'check': qc.id ~ ': the pod is not Ready while the user container is not ready',
+            'result': 'PASS' if _started | bool and _true_count | int == 0 else 'FAIL',
+            'detail': _no_start if not _started | bool
+                      else ('not Ready for ' ~ aq_gate_seconds ~ 's with /tmp/ready absent') if _true_count | int == 0
+                      else ('Ready=True in ' ~ _true_count ~ ' of the samples while the user container was not ready: '
+                            ~ 'queue-proxy is ready without the user container'),
+            'evidence': qc.id ~ '/gate.txt'},
+           {'check': qc.id ~ ': the InferenceService becomes Ready once the user container is',
+            'result': 'PASS' if (_qc_ready.rc | default(1)) == 0 else 'FAIL',
+            'detail': _no_start if not _started | bool
+                      else ('could not create /tmp/ready: ' ~ (_qc_touch.stderr | default('') | truncate(200))) if (_qc_touch.rc | default(1)) != 0
+                      else 'Ready=True' if (_qc_ready.rc | default(1)) == 0
+                      else ('not Ready within ' ~ _chk_timeout ~ 's after /tmp/ready was created (see ' ~ qc.id ~ '/isvc-status.txt)'),
+            'evidence': qc.id ~ '/isvc-status.txt'}
+         ] }}
