@@ -131,10 +131,10 @@ _component_config:
     images: ["controller", "storage-initializer"]
     models: ["sklearn-iris"]
 
-  # The runtime checks copy the SDK under test into the deployed predictor,
-  # so SDK-only changes are judged without rebuilding the runtime images.
+  # The sklearn image is built from the tree so sklearn-iris runs the SDK under
+  # test with its own dependencies; the runtime checks probe the SDK in it.
   python_sdk:
     install_types: ["kserve"]
-    images: ["controller", "storage-initializer"]
+    images: ["controller", "sklearn", "storage-initializer"]
     models: ["sklearn-iris"]
     suites: ["runtime"]

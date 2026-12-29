@@ -265,7 +265,7 @@ runtime_checks:
     enabled: true
 rt_isvcs: []            # InferenceService names to consider; empty = all Ready ones in test_namespace
 rt_max_isvcs: 3         # distinct runtime images to probe
-rt_sdk_source: tree     # tree: copy python/kserve/kserve from the tree under test; image: SDK in the runtime image
+rt_sdk_source: auto     # auto: image for PR-built runtime images, tree elsewhere; tree: copy python/kserve/kserve from the tree under test; image: SDK in the runtime image
 rt_probe_delay_s: 0.15  # duration of the probe's slow predict (default threshold is 100 ms)
 rt_exec_timeout: 120
 

@@ -8,6 +8,9 @@
     _rt_id: "{{ rt_target.isvc }}"
     _rt_dir: "{{ _chk_dir }}/{{ rt_target.isvc }}"
     _rt_exec: "kubectl exec -i -n {{ test_namespace }} {{ rt_target.pod }} -c kserve-container --"
+    _rt_src: "{{ rt_sdk_source if rt_sdk_source in ['tree', 'image']
+                 else 'image' if rt_target.image is search(':' ~ (pr_image_tag | default('') | regex_escape) ~ '$') and pr_image_tag | default('') | length > 0
+                 else 'tree' }}"
 
 - name: "Repository load of a missing model [{{ rt_target.isvc }}] | create evidence directory"
   ansible.builtin.file:
@@ -57,7 +60,7 @@
     set -o pipefail
     d={{ _rt_dir | quote }}
     py={{ _rt_py.stdout_lines[-1] | quote }}
-    {% if rt_sdk_source == 'tree' %}
+    {% if _rt_src == 'tree' %}
     if ! tar -C {{ (source_dir ~ '/python/kserve') | quote }} --exclude=__pycache__ -czf - kserve \
          | {{ _rt_exec }} "$py" -c "import sys, tarfile; tarfile.open(fileobj=sys.stdin.buffer, mode='r|gz').extractall('{{ _rt_sdk_dir }}')" \
            > "$d/sdk-copy.txt" 2>&1; then
@@ -67,13 +70,17 @@
     fi
     echo "copied {{ source_dir }}/python/kserve/kserve to {{ _rt_sdk_dir }}/kserve" >> "$d/sdk-copy.txt"
     {% else %}
-    echo "rt_sdk_source=image: nothing copied, the probe uses the kserve installed in the image" > "$d/sdk-copy.txt"
+    echo "{{ _sdk_image_note }}" > "$d/sdk-copy.txt"
     {% endif %}
-    {{ _rt_exec }} "$py" -c "import sys; {{ ("sys.path.insert(0, '" ~ _rt_sdk_dir ~ "'); ") if rt_sdk_source == 'tree' else '' }}exec(compile(sys.stdin.read(), 'repository_load_probe.py', 'exec'))" \
+    {{ _rt_exec }} "$py" -c "import sys; {{ ("sys.path.insert(0, '" ~ _rt_sdk_dir ~ "'); ") if _rt_src == 'tree' else '' }}exec(compile(sys.stdin.read(), 'repository_load_probe.py', 'exec'))" \
       < {{ (role_path ~ '/files/repository_load_probe.py') | quote }} > "$d/probe.json" 2> "$d/probe-stderr.txt" || true
     python3 -I -c 'import json, sys; json.load(open(sys.argv[1]))' "$d/probe.json" 2>/dev/null \
       || echo '{"setup_error": "the probe printed no JSON (see probe-stderr.txt)"}' > "$d/probe.json"
     cat "$d/probe.json"
+  vars:
+    _sdk_image_note: >-
+      nothing copied: the probe uses the kserve installed in {{ rt_target.image }}
+      ({{ 'built from the tree under test' if rt_sdk_source == 'auto' else 'rt_sdk_source=image' }})
   args:
     executable: /bin/bash
   register: _rt_probe
@@ -92,10 +99,15 @@
       {{ _chk_results + [{
            'check': _rt_id ~ ': probe runs in kserve-container', 'result': 'FAIL',
            'detail': _rt_out.setup_error if _rt_out.setup_error is defined
-                     else ('cannot import the SDK modules from ' ~ ('the SDK under test' if rt_sdk_source == 'tree' else 'the runtime image')
-                           ~ ' with ' ~ rt_target.image ~ ': ' ~ _rt_out.import_error),
+                     else ('cannot import the SDK modules from ' ~ ('the SDK under test copied from the tree' if _rt_src == 'tree' else 'the runtime image')
+                           ~ ' with ' ~ rt_target.image ~ ': ' ~ _rt_out.import_error ~ _dep_hint),
            'evidence': _rt_id ~ '/probe-stderr.txt' if _rt_out.setup_error is defined else _rt_id ~ '/probe.json'
          }] }}
+  vars:
+    _dep_hint: >-
+      {{ ('. The tree and the runtime image need different dependencies; this run did not build the image'
+          ~ ' from the tree (tree older than the image? merge master)')
+         if _rt_src == 'tree' and (_rt_out.import_error | default('')) is search('ModuleNotFoundError') else '' }}
 
 - name: "Repository load of a missing model [{{ rt_target.isvc }}] | write one file per scenario"
   when: _rt_py.stdout_lines[-1] != 'none' and _rt_out.scenarios is defined

@@ -12,10 +12,11 @@
 # touched and nothing is created in the cluster. Runtimes without Python and
 # the kserve SDK are skipped with the reason.
 #
-# rt_sdk_source picks the SDK under test: "tree" (default) copies
-# python/kserve/kserve from the tree under test into the pod and puts it first
-# on sys.path, so the check follows the tree even when the runtime image was
-# not rebuilt; "image" uses the SDK installed in the runtime image.
+# rt_sdk_source picks the SDK under test: "auto" (default) uses the SDK in
+# runtime images built from the tree and "tree" elsewhere; "tree" copies
+# python/kserve/kserve from the tree into the pod, first on sys.path, which
+# fails when the image lacks a dependency the tree needs; "image" uses the SDK
+# installed in the runtime image.
 
 - name: Slow sync predict warning | initialize
   ansible.builtin.set_fact:
@@ -36,7 +37,9 @@
       echo "SDK under test: not found: $src/model.py (source_dir is not a KServe tree)" > "$f"
       echo missing; exit 0
     fi
-    { echo "SDK under test: $src, copied into each probed pod at {{ _rt_sdk_dir }}"
+    { {% if rt_sdk_source == 'auto' %}echo "SDK under test: the kserve in runtime images built from the tree (tag {{ pr_image_tag | default('') }}); in other runtimes $src, copied into the pod at {{ _rt_sdk_dir }}"
+      {% else %}echo "SDK under test: $src, copied into each probed pod at {{ _rt_sdk_dir }}"
+      {% endif %}
       echo "tree commit: $(git -C {{ source_dir | quote }} rev-parse --short HEAD 2>/dev/null || echo unknown)"
     } > "$f"
     echo ok

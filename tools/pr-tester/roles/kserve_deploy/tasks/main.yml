@@ -70,6 +70,10 @@
   ansible.builtin.include_tasks: deploy_install_script.yml
   when: not (_use_make_deploy_dev | bool)
 
+- name: Point ClusterServingRuntimes at the PR-built runtime images
+  ansible.builtin.include_tasks: patch_runtime_images.yml
+  when: "'kserve' in kserve_install_types"
+
 - name: Wait for KServe controller rollout
   ansible.builtin.command: >-
     {{ role_path }}/../../scripts/live-run.sh --label "Rolling out kserve-controller-manager" --

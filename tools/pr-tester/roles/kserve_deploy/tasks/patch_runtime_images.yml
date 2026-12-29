@@ -1,0 +1,66 @@
+---
+# The install leaves each ClusterServingRuntime on the upstream image from
+# config/runtimes; point the ones whose image this run built at that image.
+
+- name: Runtime images | pick the runtimes built in this run
+  ansible.builtin.set_fact:
+    _rt_patch_prefix: "{{ (ko_docker_repo ~ '/') if cluster_type in ['crc', 'openshift'] else 'localhost/' if cluster_type == 'minikube' else '' }}"
+    _rt_patch_pull: "{{ 'Always' if cluster_type in ['crc', 'openshift'] else 'IfNotPresent' }}"
+    _rt_patch_list: "{{ kserve_runtime_images | selectattr('build', 'in', images_to_build) | list }}"
+
+- name: "Runtime images | patch {{ item.runtime }}"
+  ansible.builtin.shell: |
+    set -o pipefail
+    rt={{ item.runtime | quote }}
+    img={{ (_rt_patch_prefix ~ item.image ~ ':' ~ pr_image_tag) | quote }}
+    if ! json=$(kubectl get clusterservingruntime "$rt" -o json 2>&1); then
+      echo "$rt: not patched, the ClusterServingRuntime is not installed ($json)"; exit 0
+    fi
+    idx=$(printf '%s' "$json" | python3 -I -c 'import json, sys; c = json.load(sys.stdin)["spec"]["containers"]; print(next((i for i, x in enumerate(c) if x["name"] == "kserve-container"), ""))')
+    if [ -z "$idx" ]; then
+      echo "$rt: not patched, it has no kserve-container"; exit 0
+    fi
+    kubectl patch clusterservingruntime "$rt" --type=json -p \
+      "[{\"op\": \"replace\", \"path\": \"/spec/containers/$idx/image\", \"value\": \"$img\"},
+        {\"op\": \"add\", \"path\": \"/spec/containers/$idx/imagePullPolicy\", \"value\": \"{{ _rt_patch_pull }}\"}]" >/dev/null
+    echo "$rt -> $(kubectl get clusterservingruntime "$rt" -o jsonpath="{.spec.containers[$idx].image}") (pull {{ _rt_patch_pull }})"
+  args:
+    executable: /bin/bash
+  register: _rt_patch_out
+  changed_when: "' -> ' in _rt_patch_out.stdout"
+  loop: "{{ _rt_patch_list }}"
+  loop_control:
+    label: "{{ item.runtime }}"
+
+# Knative resolves a Revision's image tags to digests through the registry.
+# Images loaded straight into a kind or minikube node are in no registry, so
+# the Revision would fail with "failed to resolve image to digest".
+- name: Runtime images | let Knative run images loaded into the node
+  when:
+    - _rt_patch_list | length > 0
+    - deployment_mode == 'serverless'
+    - cluster_type in ['kind', 'minikube']
+  ansible.builtin.shell: |
+    set -o pipefail
+    want={{ ('localhost' if cluster_type == 'minikube' else 'index.docker.io,docker.io') | quote }}
+    if ! cur=$(kubectl get configmap config-deployment -n knative-serving \
+               -o jsonpath='{.data.registries-skipping-tag-resolving}' 2>&1); then
+      echo "config-deployment not found in knative-serving: not changed ($cur)"; exit 0
+    fi
+    merged=$(python3 -I -c 'import sys; seen = []; [seen.append(r) for r in (sys.argv[1] + "," + sys.argv[2]).split(",") if r.strip() and r not in seen]; print(",".join(seen))' "$cur" "$want")
+    if [ "$merged" = "$cur" ]; then echo "registries-skipping-tag-resolving: $cur (unchanged)"; exit 0; fi
+    kubectl patch configmap config-deployment -n knative-serving --type=merge \
+      -p "{\"data\": {\"registries-skipping-tag-resolving\": \"$merged\"}}" >/dev/null
+    echo "registries-skipping-tag-resolving: $merged"
+  args:
+    executable: /bin/bash
+  register: _rt_knative_out
+  changed_when: "'unchanged' not in _rt_knative_out.stdout and 'not changed' not in _rt_knative_out.stdout"
+
+- name: Runtime images | effective runtime images
+  ansible.builtin.debug:
+    msg: >-
+      {{ (_rt_patch_out.results | default([]) | map(attribute='stdout') | list)
+         + ([_rt_knative_out.stdout] if _rt_knative_out.stdout is defined else [])
+         if _rt_patch_list | length > 0
+         else 'No runtime image built in this run: ClusterServingRuntimes keep the images from config/runtimes' }}

@@ -269,6 +269,7 @@ Installs KServe controllers and dependencies into the cluster.
 - Installs infrastructure dependencies based on detected components (cert-manager for core, Gateway API + LWS + Envoy Gateway for LLMISvc)
 - Patches controller deployments to use the PR-built images
 - Points the agent, router and storage-initializer entries in `inferenceservice-config`, and the `default` ClusterStorageContainer, at the PR-built images. The controller reads these images from there, not from environment variables. The ClusterStorageContainer decides the storage-initializer image for `gs://`, `s3://`, `hf://` and `http(s)://` URIs.
+- Points the `kserve-sklearnserver`, `kserve-xgbserver` and `kserve-huggingfaceserver` ClusterServingRuntimes at the runtime image built in the run (`sklearn`, `xgboost`, `huggingface-cpu`; map in `kserve_runtime_images`). Runtimes whose image was not built keep the upstream image from `config/runtimes`. In serverless mode on kind or minikube, it also adds the local registry to Knative's `registries-skipping-tag-resolving`, because images loaded into the node can't be resolved to a digest.
 - Prints the effective sidecar and storage-initializer images
 - Waits for each controller pod to reach Ready state
 
@@ -334,7 +335,7 @@ When `auto_detect_components` is `true` (the default), the `pr_analyze` role sca
 | `python/xgbserver` | runtime_xgboost | KServe controller | controller, xgboost, storage-init | xgboost-iris ISVC |
 | `python/huggingfaceserver` | runtime_huggingface | KServe controller | controller, huggingface-cpu, storage-init | sklearn-iris ISVC |
 | `cmd/agent`, `pkg/agent` | agent | KServe controller | controller, agent, storage-init | sklearn-iris ISVC, sklearn-mms ISVC + TrainedModels |
-| `python/kserve/` (SDK) | python_sdk | KServe controller | controller, storage-init | sklearn-iris ISVC; turns on the [runtime checks](#runtime-checks), which copy the SDK under test into the predictor |
+| `python/kserve/` (SDK) | python_sdk | KServe controller | controller, sklearn, storage-init | sklearn-iris ISVC on the sklearn image built from the tree; turns on the [runtime checks](#runtime-checks) |
 | `kserve-kueue/`, `kserve-kueue-controller.Dockerfile` | kueue | KServe controller | controller, kserve-kueue-controller | none (the [kueue checks](#kueue-checks) deploy the manager) |
 
 PRs touching multiple components (e.g. both core ISVC and LLMISvc code) will install the union of all required infrastructure.
@@ -479,7 +480,7 @@ Tunables: `aq_logger_url`, `aq_scan_existing`.
 
 ## Runtime checks
 
-KServe Python SDK behavior inside already deployed InferenceServices, any Python runtime. Nothing is created in the cluster: the check picks one Running predictor pod per `kserve-container` image among the Ready InferenceServices in the test namespace (`targets.txt` lists the others and why), and runs a probe in a separate Python process inside that container. The running server is not touched. By default (`rt_sdk_source: tree`) the probe uses `python/kserve/kserve` from the tree under test, copied into the pod's `/tmp`, because SDK-only PRs do not rebuild the runtime images; `image` tests the SDK installed in the image. Containers without Python are SKIP.
+KServe Python SDK behavior inside already deployed InferenceServices, any Python runtime. Nothing is created in the cluster: the check picks one Running predictor pod per `kserve-container` image among the Ready InferenceServices in the test namespace (`targets.txt` lists the others and why), and runs a probe in a separate Python process inside that container. The running server is not touched. By default (`rt_sdk_source: auto`) the probe uses the SDK installed in runtime images built from the tree (SDK PRs build the sklearn image), and in other runtimes `python/kserve/kserve` from the tree, copied into the pod's `/tmp`. `tree` always copies, `image` always uses the SDK in the image. A copied SDK fails to import when the image lacks a dependency the tree needs. The row then names the missing module and says the tree and the image need different dependencies. Containers without Python are SKIP.
 
 | Check id | Passes when |
 |----------|-------------|

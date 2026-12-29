@@ -5,3 +5,10 @@ deploy_timeout: 600
 # presets re-applied (nothing is uninstalled) instead of keeping the old ones.
 kserve_install_force_upgrade: true
 kserve_namespace: kserve
+# Runtime images the image_build role can build (build: its key in
+# images_to_build, image: its image_name) and the ClusterServingRuntime that
+# runs each one.
+kserve_runtime_images:
+  - { build: sklearn, runtime: kserve-sklearnserver, image: sklearnserver }
+  - { build: xgboost, runtime: kserve-xgbserver, image: xgbserver }
+  - { build: huggingface-cpu, runtime: kserve-huggingfaceserver, image: huggingfaceserver-cpu }
